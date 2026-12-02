@@ -70,7 +70,7 @@ function tick() {
   HEALTH = { gem: { ok: 0, busy: 0, quota: 0 }, errors: [] };
   try {
     const open = P('RUN_OPEN');
-    if (open) site('post', 'health', { secs: 360, killed: true, gem: {}, errors: ['הריצה של ' + Utilities.formatDate(new Date(Number(open)), 'Asia/Jerusalem', 'HH:mm') + ' נעצרה על ידי גוגל אחרי 6 דקות, לפני שסיימה'] });
+    if (open) site('post', 'health', { secs: 360, killed: true, gem: {}, errors: ['הריצה של ' + Utilities.formatDate(new Date(Number(open)), 'Asia/Jerusalem', 'HH:mm') + ' נעצרה באמצע, בשלב ' + (P('RUN_STEP') || '?')] });
     props().setProperty('RUN_OPEN', String(Date.now()));
   } catch (e) {}
   const ce = console.error;
@@ -78,30 +78,42 @@ function tick() {
   try {
     try { site('post', 'app', { url: P('APP_URL') || ScriptApp.getService().getUrl() || '', secret: P('APP_SECRET'), last: P('APP_LAST') }); } catch (e) { console.error('app', e); }
     const st = site('get', 'status');
+    // owner 2.12: when a run dies (no memory), the log and the next run know in which step
+    const step = n => { console.log('step ' + n + ' ' + Math.round(elapsed()) + 's'); try { props().setProperty('RUN_STEP', n); } catch (e) {} };
+    step('start');
     ILAN_OPEN = (st.ilan || {}).open || [];
     try { indexCalls(); } catch (e) { console.error('index', e); }   // owner 19.11: the list of calls first (quick), so a slow reading never hides new calls
     // owner 24.11: a mail check someone asked for with the button runs first (a Gmail search takes seconds), never after the slow Gemini work
+    step('mailAsk');
     try { mailScans(Object.assign({}, st, { mailScan: (st.mailScan || []).filter(m => m.ask) })); } catch (e) { console.error('mailAsk', e); }
     try { phoneTexts(st); } catch (e) { console.error('phoneTexts', e); }   // owner 24.11: calls the phone transcribed itself
+    step('inbox');
     try { inboxSort(st); } catch (e) { console.error('inboxSort', e); }   // owner 2.12: every mail is brought, sorted and kept ("דואר נכנס")
     try { inboxReads(st); } catch (e) { console.error('inboxReads', e); }
+    step('ilan');
     try { ilanOld(st); } catch (e) { console.error('ilanOld', e); }   // owner 19.11: Ilan's calls first
     try { ilanMerge(st); } catch (e) { console.error('ilanMerge', e); }   // owner 24.11: the same request from several calls = one task (once)
     try { sortCalls(st); } catch (e) { console.error('sortCalls', e); }   // owner 24.11 (early, so a long run never skips it): who an unknown call is with
     try { photoChecks(st); } catch (e) { console.error('photoChecks', e); }   // owner 24.11 (early): only the place's own site and real photos of it
+    step('recordings');
     try { recordings(st); } catch (e) { console.error('recordings', e); }
     try { placeCallsRun(st); } catch (e) { console.error('placeCalls', e); }
     try { briefsRun(st); } catch (e) { console.error('briefs', e); }   // owner 25.11: the short facts of each place for the sheet (Ilan)   // owner 25.11: calls with a place that were filed nowhere
     try { relistens(st); } catch (e) { console.error('relistens', e); }   // early: it needs minutes
     try { answerAsks(st); } catch (e) { console.error('asks', e); }
     try { outbox(st); } catch (e) { console.error('outbox', e); }
+    step('replies');
     try { replies(st); } catch (e) { console.error('replies', e); }
     try { parses(st); } catch (e) { console.error('parses', e); }
+    step('mailScans');
     try { mailScans(Object.assign({}, st, { mailScan: (st.mailScan || []).filter(m => !m.ask) })); } catch (e) { console.error('mailScans', e); }
     try { driveCopies(st); } catch (e) { console.error('driveCopies', e); }
+    step('web');
     try { webLooks(st); } catch (e) { console.error('webLooks', e); }
+    step('funMails');
     try { funMails(st); } catch (e) { console.error('funMails', e); }   // owner 24.11: the attractions' mail (with the files) and WhatsApp, like the hotels
     try { funReads(st); } catch (e) { console.error('funReads', e); }
+    step('sheets');
     try { sheets(st); } catch (e) { console.error('sheets', e); }
   } finally {
     try { console.error = ce; } catch (e) {}
@@ -333,8 +345,10 @@ var ILAN_OPEN = [];
 /** What an attraction wrote (mail with its files, or WhatsApp): the offer, prices, dates, and the details for the catalog. */
 function readFun(text, files, name, src) {
   const parts = [];
-  let extra = '';
+  let extra = '', room = 9 * 1024 * 1024;   // what is sent to Gemini at once
   for (const f of (files || []).slice(0, 4)) {
+    if (f.size > room) { extra += '\n\n(The file "' + f.name + '" was too big to read here.)'; continue; }
+    room -= f.size;
     if ((/pdf/.test(f.mime) || /\.pdf$/i.test(f.name)) && f.size < 15 * 1024 * 1024) parts.push({ inline_data: { mime_type: 'application/pdf', data: Utilities.base64Encode(f.blob.getBytes()) } });
     else if (/^image\//.test(f.mime) && f.size < 8 * 1024 * 1024 && !/heic/.test(f.mime)) parts.push({ inline_data: { mime_type: f.mime, data: Utilities.base64Encode(f.blob.getBytes()) } });
     else if (/word|officedocument|excel|spreadsheet|msword/.test(f.mime) || /\.(docx|xlsx)$/i.test(f.name)) { const t = officeText(f.blob, f.name); if (t) extra += '\n\n==== The file "' + f.name + '" ====\n' + t; }
@@ -768,7 +782,7 @@ function fileUp(o, blobOf) {
     const t = site('post', 'fileup', o);
     if (t.url) return t.url;
     const r = UrlFetchApp.fetch('https://vercel.com/api/blob/?pathname=' + encodeURIComponent(t.pathname), {
-      method: 'put', contentType: o.type, payload: blobOf().getBytes(), muteHttpExceptions: true,
+      method: 'put', contentType: o.type, payload: blobOf(), muteHttpExceptions: true,
       headers: { authorization: 'Bearer ' + t.token, 'x-api-version': '13', 'x-vercel-blob-store-id': t.storeId, 'x-vercel-blob-access': 'public', 'x-content-type': o.type },
     });
     const u = r.getResponseCode() < 300 ? JSON.parse(r.getContentText()).url : '';
@@ -1068,7 +1082,8 @@ function mailFiles(msg) {
   const out = [];
   let list = [];
   try { list = msg.getAttachments({ includeInlineImages: false, includeAttachments: true }); } catch (e) { return out; }
-  for (const a of list.slice(0, 6)) {
+  for (let ai = 0; ai < Math.min(list.length, 6); ai++) {
+    const a = list[ai];
     try {
       const name = a.getName() || 'קובץ', mime = (a.getContentType() || '').toLowerCase(), size = a.getSize();
       if (/^image\//.test(mime) && size < 40 * 1024) continue;   // a signature / logo / icon
@@ -1077,7 +1092,7 @@ function mailFiles(msg) {
       const same = savedFolder().getFilesByName(fname);
       const web = fileUp({ msgId: msg.getId(), name: name, type: /\.pdf$/i.test(name) ? 'application/pdf' : mime.split(';')[0], size: size }, () => a.copyBlob());   // owner 2.12: opens for everyone
       const f = same.hasNext() ? same.next() : savedFolder().createFile(a.copyBlob().setName(fname));
-      out.push({ name: name, url: web || f.getUrl(), mime: mime, size: size, blob: a.copyBlob() });
+      out.push({ name: name, url: web || f.getUrl(), mime: mime, size: size, mid: msg.getId(), ai: ai, get blob() { return GmailApp.getMessageById(this.mid).getAttachments({ includeInlineImages: false, includeAttachments: true })[this.ai].copyBlob(); } });
     } catch (e) { console.error('mailFile', e); }
   }
   return out;
@@ -1093,8 +1108,10 @@ function officeText(blob, name) {
 /** A mail (and the files that came with it) → the hotel's details, prices, availability, and a summary that says what each file is. */
 function readMail(text, files, sv, hotelName) {
   const parts = [];
-  let extra = '';
+  let extra = '', room = 9 * 1024 * 1024;   // what is sent to Gemini at once
   for (const f of (files || []).slice(0, 4)) {
+    if (f.size > room) { extra += '\n\n(The file "' + f.name + '" was too big to read here.)'; continue; }
+    room -= f.size;
     if ((/pdf/.test(f.mime) || /\.pdf$/i.test(f.name)) && f.size < 15 * 1024 * 1024) parts.push({ inline_data: { mime_type: 'application/pdf', data: Utilities.base64Encode(f.blob.getBytes()) } });
     else if (/^image\//.test(f.mime) && f.size < 8 * 1024 * 1024 && !/heic/.test(f.mime)) parts.push({ inline_data: { mime_type: f.mime, data: Utilities.base64Encode(f.blob.getBytes()) } });
     else if (/word|officedocument|excel|spreadsheet|msword/.test(f.mime) || /\.(docx|xlsx)$/i.test(f.name)) { const t = officeText(f.blob, f.name); if (t) extra += '\n\n==== The file "' + f.name + '" ====\n' + t; }
