@@ -99,8 +99,20 @@ async function onMessage(m, old) {
   const mine = !!m.key.fromMe;
   const from = mine ? 'אנחנו' : (m.pushName || phone);
   const text = textOf(c).trim();
-  const media = c.imageMessage ? 'image' : c.videoMessage ? 'video' : c.audioMessage ? 'audio' : '';
+  const doc = c.documentMessage;   // owner 2.12: a price quote / menu / contract sent as a file
+  const media = doc ? 'document' : c.imageMessage ? 'image' : c.videoMessage ? 'video' : c.audioMessage ? 'audio' : '';
   if (text) outbox.push({ phone, from, text, at: atOf(m), mine, link: true });
+  if (media === 'document') {
+    const mime = String(doc.mimetype || '').toLowerCase().split(';')[0].trim();
+    const ext = { 'application/pdf': 'pdf', 'application/msword': 'doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx', 'application/vnd.ms-excel': 'xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx', 'image/jpeg': 'jpg', 'image/png': 'png' }[mime];
+    if (mine || !ext || Number(doc.fileLength || 0) > 30 * 1024 * 1024) return;
+    try {
+      const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: log, reuploadRequest: sock.updateMediaMessage });
+      const blob = await put(`hotels/wa-${nine(phone)}-${Date.now()}.${ext}`, buf, { access: 'public', contentType: mime, addRandomSuffix: true });
+      await portal('wamedia', { phone, from, kind: 'document', name: doc.fileName || doc.title || 'קובץ', mime, text, url: blob.url, at: atOf(m), id: m.key.id });
+    } catch (e) { log.error('document ' + e.message); }
+    return;
+  }
   if (media && !mine) {
     try {
       const buf = await downloadMediaMessage(m, 'buffer', {}, { logger: log, reuploadRequest: sock.updateMediaMessage });

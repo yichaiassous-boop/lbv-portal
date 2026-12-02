@@ -13,7 +13,7 @@ const port = Number(process.env.PORT) || 5190;
 const PASSWORD = process.env.ADMIN_PASSWORD || '';
 const STATS = {};   // local visit counts (/api/track)
 const sessions = new Map(); // session id → { n: name, r: role }
-const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.svg': 'image/svg+xml' };
+const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css', '.js': 'text/javascript', '.mjs': 'text/javascript', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.mp4': 'video/mp4', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.wav': 'audio/wav', '.svg': 'image/svg+xml' };
 
 // FAL_FAKE=1: a stand-in for fal.ai (the twin page, api/_twin.js), so every flow can be tested without spending money.
 // Every request runs 6 s; then the image edit returns the photo, video edits return the clip, the scene video returns

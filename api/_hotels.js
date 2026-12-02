@@ -30,6 +30,7 @@ import path from 'node:path';
 import { isAuthed, readBody } from './_lib.js';
 import { redis, redisReady } from './_redis.js';
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client';
+import { inboxOf } from './_inbox.js';
 // owner 26.11: a file shared from the phone (שתף ← LBV): also documents (a price quote, a menu, a contract)
 const SHARE_TYPES = { 'application/pdf': 'pdf', 'application/msword': 'doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx', 'application/vnd.ms-excel': 'xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx', 'audio/ogg': 'ogg', 'audio/mpeg': 'mp3', 'audio/mp4': 'm4a', 'audio/aac': 'aac' };
 const WA_MEDIA_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'video/mp4', 'video/3gpp', 'video/quicktime'];
@@ -821,6 +822,7 @@ export default async function hotelsHandler(req, res) {
     /* ----- the admin ----- */
     const s = req.lbvUser || isAuthed(req);
     if (!s) return send(res, 401, { error: 'login' });
+    if (q('inbox') || q('inboxItem') || body.op === 'inbox') return inbox.admin(req, res, s, q, body);   // owner 2.12: "דואר נכנס"
     // owner 25.11: inside the phone app the page reports what the phone has done (last check, errors, version, who is logged in),
     // so a phone that stopped sending calls can be seen from the computer. Any logged-in user; only the owner reads it.
     if (req.method === 'POST' && body.op === 'phonestat') {
@@ -1432,7 +1434,11 @@ async function managerList(req) {
 }
 
 /* ---------- the Apps Script's side ---------- */
+// owner 2.12: "דואר נכנס" (api/_inbox.js)
+const inbox = inboxOf({ kv, getJ, setJ, allJ, K, str, link, pick, rid, now, norm, digits, sha, AVAIL, cleanHotel, cleanPrices, mergeCall, cardLive, send,
+  token: (pathname, type) => generateClientTokenFromReadWriteToken({ token: process.env.BLOB_READ_WRITE_TOKEN, pathname, allowedContentTypes: [type], maximumSizeInBytes: 30 * 1024 * 1024, addRandomSuffix: true, validUntil: Date.now() + 20 * 60e3 }) });
 async function script(req, res, what, userId, b) {
+  if (['fileup', 'filedone', 'inboxput', 'inboxread'].includes(what)) return inbox.script(req, res, what, userId, b);
   const u = await userRec(userId);
   u.ping = now();
 
@@ -1568,7 +1574,8 @@ async function script(req, res, what, userId, b) {
         .sort((a2, b2) => String(b2.at).localeCompare(String(a2.at))).slice(0, 3)
         .map(c => ({ id: c.id, at: c.at, name: c.name || '', phone: whoOf(c).d, local: !!c.local, text: c.local ? str(c.sum?.transcript || '', 30000) : '' }));
     }
-    return send(res, 200, { briefs, placeCalls, inboxPlaces: [...inboxPlaces.values()].slice(0, 200), mailKnown: [...mailKnown].slice(-3000), sortCalls, sortExamples: sortExamplesOut, funMail, funRead, ilan, windows, mode, surveys: active, outbox, threads, asks, watch: jobs.watch.slice(0, 300), parses: jobs.parses.slice(0, 5), mailScan: jobs.mailScan.concat(jobs.mailAuto).slice(0, 5), photoCheck: jobs.photoCheck.slice(0, 4), webLook: jobs.webLook.slice(0, 3), webRedo: jobs.webRedo.slice(0, 2), relisten: jobs.relisten.slice(0, 1), wa: jobs.wa.slice(0, 300) });
+    const inboxSt = userId === 'owner' ? await inbox.status(surveys) : null;
+    return send(res, 200, { inbox: inboxSt, briefs, placeCalls, inboxPlaces: [...inboxPlaces.values()].slice(0, 200), mailKnown: [...mailKnown].slice(-3000), sortCalls, sortExamples: sortExamplesOut, funMail, funRead, ilan, windows, mode, surveys: active, outbox, threads, asks, watch: jobs.watch.slice(0, 300), parses: jobs.parses.slice(0, 5), mailScan: jobs.mailScan.concat(jobs.mailAuto).slice(0, 5), photoCheck: jobs.photoCheck.slice(0, 4), webLook: jobs.webLook.slice(0, 3), webRedo: jobs.webRedo.slice(0, 2), relisten: jobs.relisten.slice(0, 1), wa: jobs.wa.slice(0, 300) });
   }
 
   // The robot's web-app address (for the phone app) + when the app last sent a recording
@@ -1834,6 +1841,7 @@ async function script(req, res, what, userId, b) {
       if ((h.log || []).some(l => l.msgId === msgId)) continue;
       h.log = [...(h.log || []), { t: x.out ? 'mail-out' : 'mail-in', state: x.out ? 'sent' : undefined, to: x.out ? str(x.to, 200) : undefined, at: str(x.at, 40) || now(), from: str(x.from, 200), subject: str(x.subject, 200), body: str(x.body, 12000), msgId, threadId: str(x.threadId, 80), files: (Array.isArray(x.files) ? x.files : []).slice(0, 10).map(f => ({ name: str(f.name, 160), url: link(f.url, 400) })) }].slice(-80);
       await setJ(key, h.id, h); added++;
+      if (userId === 'owner') { const isv = await getJ(K.surveys, str(x.surveyId, 40)); await inbox.note(x, { surveyId: isv.id, hotelId: h.id, name: h.name || '', title: isv.title || '' }); }
       // owner 25.11: the same place in another event card (a copy, "לשכפל") has the same mail thread: the reply goes there too,
       // and is read there as well (a parse job with the mail's text), so each card gets the prices / dates from it
       const threadId = str(x.threadId, 80);
@@ -1875,7 +1883,7 @@ async function script(req, res, what, userId, b) {
     const waFact = (r.prices || []).length || ((r.keyQuotes || []).length && !emptySum(r.summary)) || (r.availability?.status && r.availability.status !== 'unknown') || Object.values(r.hotel || {}).some(v => v !== null && v !== undefined && v !== '' && !(Array.isArray(v) && !v.length));
     if (!b.error && r && (b.src === 'wa' ? waFact : (r.summary || (r.prices || []).length || r.availability || r.hotel))) {
       const src = pick(b.src, ['paste', 'mail', 'wa'], 'paste');
-      mergeCall(h, { ...r, hotel: r.hotel || {} }, { t: 'text', src, at: now(), files: (Array.isArray(b.files) ? b.files : []).slice(0, 10).map(f => ({ name: str(f.name, 160), url: link(f.url, 400) })).filter(f => f.name), summary: str(r.summary, 1500), avail: pick(r.availability?.status, AVAIL, 'unknown'), availText: str(r.availability?.text, 400), quotes: (Array.isArray(r.keyQuotes) ? r.keyQuotes : []).slice(0, 8).map(x => ({ time: '', who: str(x.speaker, 40), text: str(x.text, 500) })) });
+      mergeCall(h, { ...r, hotel: r.hotel || {} }, { t: 'text', src, at: now(), ...(b.msgId ? { inbox: str(b.msgId, 80), prices: cleanPrices(r.prices), docs: (Array.isArray(r.docs) ? r.docs : []).slice(0, 8).map(x => ({ name: str(x.name, 160), kind: pick(x.kind, ['quote', 'menu', 'contract', 'other'], 'other'), terms: (Array.isArray(x.terms) ? x.terms : []).slice(0, 10).map(t => str(t, 240)) })) } : {}), files: (Array.isArray(b.files) ? b.files : []).slice(0, 10).map(f => ({ name: str(f.name, 160), url: link(f.url, 400) })).filter(f => f.name), summary: str(r.summary, 1500), avail: pick(r.availability?.status, AVAIL, 'unknown'), availText: str(r.availability?.text, 400), quotes: (Array.isArray(r.keyQuotes) ? r.keyQuotes : []).slice(0, 8).map(x => ({ time: '', who: str(x.speaker, 40), text: str(x.text, 500) })) });
     } else if (b.error && !busy) h.log = [...(h.log || []), { t: 'note', at: now(), by: 'המערכת', text: 'לא הצלחתי לקרוא את הטקסט: ' + str(b.error, 200) }].slice(-80);
     h.updatedAt = now();
     await setJ(key, h.id, h);
@@ -1897,19 +1905,20 @@ async function script(req, res, what, userId, b) {
   // A photo joins the card's photos; a video or a voice note is kept in the history with a link to open it.
   if (what === 'wamedia') {
     if (userId !== 'owner') return send(res, 403, { error: 'owner' });
-    const d = digits(b.phone).slice(-9), kind = pick(b.kind, ['image', 'video', 'audio'], ''), url = str(b.url, 500);
+    const d = digits(b.phone).slice(-9), kind = pick(b.kind, ['image', 'video', 'audio', 'document'], ''), url = str(b.url, 500), docName = str(b.name, 160).replace(/[\r\n]+/g, ' ').trim() || 'קובץ מהוואטסאפ', docCards = [];
     if (d.length < 8 || !kind || !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\/hotels\/wa-[\w.\-]+$/i.test(url)) return send(res, 400, { error: 'bad' });
     const at = str(b.at, 40) || now(), sec = Math.round(Number(b.seconds) || 0), mmss = sec ? ` (${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')})` : '';
-    const label = kind === 'video' ? 'סרטון מהוואטסאפ' + mmss : 'הודעה קולית מהוואטסאפ' + mmss;
+    const label = kind === 'video' ? 'סרטון מהוואטסאפ' + mmss : kind === 'document' ? 'קובץ מהוואטסאפ: ' + docName : 'הודעה קולית מהוואטסאפ' + mmss;
     let filed = 0;
     for (const sv of await allJ(K.surveys)) {
       const key = K.hotels(sv.id);
       for (const h of await allJ(key)) {
         if (![h.phone, h.phone2].some(x => digits(x).slice(-9) === d)) continue;
         if (kind === 'image') h.myPhotos = [...(h.myPhotos || []), url].filter((u, i, a) => a.indexOf(u) === i).slice(-40);
-        else if (!(h.log || []).some(l => l.waId && l.waId === str(b.id, 80))) h.log = [...(h.log || []), { t: 'note', at, by: 'וואטסאפ', text: label, waId: str(b.id, 80) || undefined, files: [{ name: kind === 'video' ? 'לצפייה בסרטון' : 'להאזנה', url }] }].slice(-80);
+        else if (!(h.log || []).some(l => l.waId && l.waId === str(b.id, 80))) h.log = [...(h.log || []), { t: 'note', at, by: 'וואטסאפ', text: label, waId: str(b.id, 80) || undefined, files: [{ name: kind === 'video' ? 'לצפייה בסרטון' : kind === 'document' ? docName : 'להאזנה', url }] }].slice(-80);
         h.updatedAt = now();
         await setJ(key, h.id, h); filed++;
+        if (cardLive(sv)) docCards.push({ surveyId: sv.id, hotelId: h.id, name: h.name || '', title: sv.title || '' });
       }
     }
     for (const f of await allJ('fn:all')) {
@@ -1917,6 +1926,8 @@ async function script(req, res, what, userId, b) {
       f.waMedia = [...(f.waMedia || []), { kind, url, at, label }].slice(-30);
       await setJ('fn:all', f.id, f); filed++;
     }
+    // owner 2.12: a price quote sent as a file on WhatsApp is read like one that came by mail
+    if (kind === 'document' && docCards.length) await inbox.waDoc({ id: 'wa-' + sha(str(b.id, 80) || url).slice(0, 24), phone: '0' + d, from: str(b.from, 120), url, name: docName, mime: str(b.mime, 90).toLowerCase(), at, cards: docCards, text: str(b.text, 4000) });
     return send(res, 200, { ok: true, filed });
   }
 

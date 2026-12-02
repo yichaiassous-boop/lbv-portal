@@ -2,6 +2,7 @@
 // Calls are recorded on the work phone; while "survey mode" is on, the Google script reads them with Gemini
 // and fills the hotels here. Every hotel keeps its whole history: calls (summary, key sentences with their
 // time, the full transcript, the recording), e-mails sent and the replies, and notes, all searchable.
+import { openDoc, isDoc } from './pdfview.js';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1065,6 +1066,8 @@ function hotelView(sv, x) {
   if (mailOpen && mailDraft) wrap.append(mailForm(sv, x));
   if (pasteOpen) wrap.append(pasteForm(sv, x));
 
+  const docs = docsCard(x);
+  if (docs) wrap.append(docs);
   const cols = h('<div class="hs-cols"></div>');
   cols.append(timeline(sv, x));
   const side = h('<div></div>');
@@ -1202,6 +1205,35 @@ function mailForm(sv, x) {
 
 /** owner 25.11: a fee, a commission or an add-on is never the place's price (same rule as the site) */
 const isExtra = p => /תוספת|עמלה|עמלת|דמי שירות|דמי טיפול|בר אלכוהול|שדרוג|הקמות|הקמה|^\s*%|אחוז/.test([p.level, p.board].join(' ')) || /^\s*(עמלת|עמלה|דמי )/.test(p.note || '');
+/** owner 2.12: every file the place sent (price quotes first), opened full screen with the prices and conditions next to it. */
+function docsOf(x) {
+  const by = new Map();
+  for (const l of x.log || []) for (const f of l.files || []) {
+    if (l.t === 'call' || !safeUrl(f.url) || !isDoc(f)) continue;
+    const k = f.url, was = by.get(k);
+    const doc = (l.docs || []).find(d => d.name === f.name) || ((l.files || []).length === 1 ? (l.docs || [])[0] : null);
+    const e = was || { name: f.name, url: f.url, at: l.at, kind: 'other', prices: [], terms: [], summary: '' };
+    if (l.t === 'text') { e.summary = l.summary || e.summary; if ((l.prices || []).length) e.prices = l.prices; }
+    else e.at = l.at;
+    if (doc) { e.kind = doc.kind; e.terms = doc.terms || []; }
+    by.set(k, e);
+  }
+  const list = [...by.values()];
+  for (const e of list) if (e.kind === 'other' && /הצעת מחיר|הצעה|quote|devis|offer|proposal/i.test(e.name)) e.kind = 'quote';
+  return list.sort((a, b) => (b.kind === 'quote') - (a.kind === 'quote') || String(b.at).localeCompare(String(a.at)));
+}
+const DOC_KIND = { quote: 'הצעת מחיר', menu: 'תפריט', contract: 'חוזה', other: 'קובץ' };
+function docsCard(x) {
+  const list = docsOf(x);
+  if (!list.length) return null;
+  const c = h('<section class="card hs-docs"><h2>הצעות מחיר וקבצים</h2><div class="hs-docs__l"></div></section>');
+  for (const d of list) {
+    const b = h(`<button class="hs-doc${d.kind === 'quote' ? ' hs-doc--q' : ''}" type="button"><i>${/\.pdf($|\?)/i.test(d.name + ' ' + d.url) ? 'PDF' : 'קובץ'}</i><span><b>${DOC_KIND[d.kind]}</b><small>${esc(d.name)} · ${dmy(d.at)}</small></span></button>`);
+    b.addEventListener('click', () => openDoc({ ...d, place: x.name || '' }));
+    c.lastElementChild.append(b);
+  }
+  return c;
+}
 /** The hotel's whole history, newest first: the place to find "they told us it's full" weeks later. */
 function timeline(sv, x) {
   const c = h(`<section class="card hs-tl"><div class="card__head"><div><h2>כל ההיסטוריה</h2><p>שיחות, מיילים והערות. אפשר לשלוח כל שיחה כהוכחה.</p></div></div>
@@ -1242,6 +1274,12 @@ function timeline(sv, x) {
       }));
     });
   };
+  c.addEventListener('click', e => {   // owner 2.12: a file opens here, full screen, not in another tab
+    const a = e.target.closest('a[href]');
+    if (!a || e.ctrlKey || e.metaKey) return;
+    const d = docsOf(x).find(y => y.url === a.getAttribute('href'));
+    if (d) { e.preventDefault(); openDoc({ ...d, place: x.name || '' }); }
+  });
   for (const l of log) {
     if (l.t === 'call') {
       const [an, ac] = AV[l.avail] || AV.unknown;
