@@ -163,7 +163,7 @@ function recordings(st) {
   files.sort((a, b) => a.getDateCreated() - b.getDateCreated());
   let done = 0;
   for (const f of files) {
-    if (done >= MAX_PER_RUN) return;   // the rest next run (SINCE stays at the last one handled)
+    if (done >= MAX_PER_RUN || (done && elapsed() > 110) || elapsed() > 170) return;   // the rest next run (SINCE stays at the last one handled)
     const at = recordedAt(f);
     // owner 19.11: a call with Ilan → what he asks for + tasks (never a hotel)
     if (ilanFor(st, f, at)) {
@@ -177,7 +177,12 @@ function recordings(st) {
     if (w) {
       const sv = (st.surveys || []).find(s => s.id === w.surveyId);
       if (sv) {
-        const result = listen(f, sv, at);
+        const tr = String(P('REC_TRY') || '').split('|'), n = tr[0] === f.getId() ? Number(tr[1]) || 0 : 0;
+        if (n >= 3) { console.error('recordings: skipped after 3 tries: ' + f.getName()); props().setProperty('SINCE', f.getDateCreated().toISOString()); continue; }
+        props().setProperty('REC_TRY', f.getId() + '|' + (n + 1));   // counted before: a run that dies counts too
+        console.log('recordings: ' + f.getName() + ' ' + Math.round(f.getSize() / 1048576) + ' MB, try ' + (n + 1));
+        let result;
+        try { result = listen(f, sv, at); } catch (e) { if (/gemini (429|503|5\d\d)|out of time/i.test(String(e))) props().setProperty('REC_TRY', f.getId() + '|' + n); throw e; }   // Gemini busy: not its fault, again next run
         if (result && result.relevant) { result.hotel = result.hotel || {}; if (!result.hotel.phone) result.hotel.phone = phoneOf(f); }
         site('post', 'call', { surveyId: sv.id, at: at.toISOString(), file: { id: f.getId(), name: f.getName(), url: f.getUrl() }, result: result });
         done++;
@@ -237,8 +242,8 @@ function listen(file, sv, at, question) {
   const blob = file.getBlob();
   let mime = blob.getContentType() || 'audio/mp4';
   if (/octet/.test(mime)) mime = /\.amr$/i.test(file.getName()) ? 'audio/amr' : /\.mp3$/i.test(file.getName()) ? 'audio/mpeg' : /\.wav$/i.test(file.getName()) ? 'audio/wav' : 'audio/mp4';
-  if (blob.getBytes().length < 14 * 1024 * 1024) part = { inline_data: { mime_type: mime, data: Utilities.base64Encode(blob.getBytes()) } };
-  else part = { big: { blob: blob, mime: mime, name: file.getName() } };   // uploaded per key inside gemini()
+  if (file.getSize() < 3 * 1024 * 1024) part = { inline_data: { mime_type: mime, data: Utilities.base64Encode(blob.getBytes()) } };
+  else part = { big: { blob: blob, mime: mime, name: file.getName(), size: file.getSize() } };   // uploaded per key inside gemini()
   }
 
   if (!sv) return gemini(part, [
@@ -320,7 +325,7 @@ function listenIlan(file, at) {
   const blob = file.getBlob();
   let mime = blob.getContentType() || 'audio/mp4';
   if (/octet/.test(mime)) mime = /\.amr$/i.test(file.getName()) ? 'audio/amr' : /\.mp3$/i.test(file.getName()) ? 'audio/mpeg' : /\.wav$/i.test(file.getName()) ? 'audio/wav' : 'audio/mp4';
-  part = blob.getBytes().length < 14 * 1024 * 1024 ? { inline_data: { mime_type: mime, data: Utilities.base64Encode(blob.getBytes()) } } : { big: { blob: blob, mime: mime, name: file.getName() } };
+  part = file.getSize() < 3 * 1024 * 1024 ? { inline_data: { mime_type: mime, data: Utilities.base64Encode(blob.getBytes()) } } : { big: { blob: blob, mime: mime, name: file.getName(), size: file.getSize() } };
   }
   const Q = { type: 'OBJECT', properties: { time: { type: 'STRING' }, speaker: { type: 'STRING' }, text: { type: 'STRING' } } };
   return gemini(part, [
@@ -434,7 +439,7 @@ function sortCalls(st) {
         const file = DriveApp.getFileById(x.id), blob = file.getBlob();
         let mime = blob.getContentType() || 'audio/mp4';
         if (/octet/.test(mime)) mime = /\.amr$/i.test(file.getName()) ? 'audio/amr' : /\.mp3$/i.test(file.getName()) ? 'audio/mpeg' : /\.wav$/i.test(file.getName()) ? 'audio/wav' : 'audio/mp4';
-        part = blob.getBytes().length < 14 * 1024 * 1024 ? { inline_data: { mime_type: mime, data: Utilities.base64Encode(blob.getBytes()) } } : { big: { blob: blob, mime: mime, name: file.getName() } };
+        part = file.getSize() < 3 * 1024 * 1024 ? { inline_data: { mime_type: mime, data: Utilities.base64Encode(blob.getBytes()) } } : { big: { blob: blob, mime: mime, name: file.getName(), size: file.getSize() } };
       }
       const r = gemini(part, [
         'This is a phone call on the work phone of La Belle Vie (לה בל וי), an Israeli company that produces events: weddings, bar mitzvas, galas, fun days (ימי כיף) for groups, and holidays in hotels.',
@@ -1019,24 +1024,24 @@ function watchFor(st, f, at) {
 function gemini(part, prompt, schema) {
   // busy (503) / no quota (429) on the main model -> the next model (genWeb)
   const body = p => ({ contents: [{ role: 'user', parts: [p, { text: prompt }] }], generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.1 } });
-  const r = genWeb(part.big ? key => body({ file_data: { mime_type: part.big.mime, file_uri: uploadToGemini(part.big.blob, part.big.mime, part.big.name, key) } }) : body(part));
+  const r = genWeb(part.big ? key => body({ file_data: { mime_type: part.big.mime, file_uri: uploadToGemini(part.big.blob, part.big.mime, part.big.name, key, part.big.size) } }) : body(part));
   if (r.code >= 300) throw new Error('gemini ' + r.code + ' ' + String(r.body).slice(0, 300));
   const j = JSON.parse(r.body);
   const text = (((j.candidates || [])[0] || {}).content || { parts: [] }).parts.map(p => p.text || '').join('');
   return JSON.parse(text);
 }
 /** Big recordings go through the Gemini Files API (kept there 48 hours, then deleted by Google). */
-function uploadToGemini(blob, mime, name, key) {
+function uploadToGemini(blob, mime, name, key, size) {
   key = key || P('GEMINI_KEY');
-  const bytes = blob.getBytes();
+  if (!size) size = blob.getBytes().length;
   const start = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/upload/v1beta/files', {
     method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-    headers: { 'x-goog-api-key': key, 'X-Goog-Upload-Protocol': 'resumable', 'X-Goog-Upload-Command': 'start', 'X-Goog-Upload-Header-Content-Length': String(bytes.length), 'X-Goog-Upload-Header-Content-Type': mime },
+    headers: { 'x-goog-api-key': key, 'X-Goog-Upload-Protocol': 'resumable', 'X-Goog-Upload-Command': 'start', 'X-Goog-Upload-Header-Content-Length': String(size), 'X-Goog-Upload-Header-Content-Type': mime },
     payload: JSON.stringify({ file: { display_name: name.slice(0, 100) } }),
   });
   const h = start.getAllHeaders();
   const up = h['x-goog-upload-url'] || h['X-Goog-Upload-URL'];
-  const r = UrlFetchApp.fetch(up, { method: 'post', contentType: mime, payload: bytes, muteHttpExceptions: true, headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' } });
+  const r = UrlFetchApp.fetch(up, { method: 'post', contentType: mime, payload: blob, muteHttpExceptions: true, headers: { 'X-Goog-Upload-Offset': '0', 'X-Goog-Upload-Command': 'upload, finalize' } });
   const f = JSON.parse(r.getContentText()).file;
   for (let i = 0; i < 30 && f.state === 'PROCESSING'; i++) {
     Utilities.sleep(2000);

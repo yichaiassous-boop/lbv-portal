@@ -31,6 +31,7 @@
 .mi-pick__l button { text-align: start; border: 1px solid var(--line); background: #fff; border-radius: 9px; padding: 9px 12px; font: inherit; cursor: pointer; display: grid; min-height: 44px; color: var(--ink); }
 .mi-pick__l button:hover { border-color: var(--gold); } .mi-pick__l small { color: var(--ink-3); }
 .mi-pick__new { display: grid; gap: 10px; justify-items: start; } .mi-pick__new .field { width: 100%; max-width: 420px; } .mi-pick__new h3 { margin: 0; font-size: 1rem; }
+.mi-clean { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; } .mi-clean p { margin: 0; color: var(--ink-2); }
 .mi-foot { margin-top: 18px; }
 .hs-docs { margin-bottom: 16px; }
 .hs-docs h2 { margin: 0 0 12px; }

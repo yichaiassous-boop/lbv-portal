@@ -46,6 +46,17 @@ function rows(pg, list) {
   const all = pool.filter(x => words.every(w => [x.from, x.subject, x.snip, x.sum, x.guess?.name, ...(x.cards || []).map(c => c.name + ' ' + c.title), ...(x.files || []).map(f => f.name)].join(' ').toLowerCase().includes(w)));
   list.innerHTML = '';
   if (!all.length) list.append(h(`<div class="card mi-empty"><p>${words.length ? 'לא נמצא.' : tab === 'wait' ? 'אין כרגע מייל שמחכה להחלטה שלך.' : tab === 'filed' ? 'עוד לא נכנסו מיילים.' : 'אין מיילים שסומנו כלא קשורים.'}</p></div>`));
+  if (tab === 'skip' && !words.length && all.length) {
+    const c = h('<div class="mi-clean"><p>מה שכאן לא קשור לאירועים. אפשר למחוק הכול כדי לפנות מקום.</p><button class="btn btn--danger btn--sm" type="button"></button></div>'), b = c.lastElementChild;
+    b.textContent = all.length === 1 ? 'למחוק את המייל' : 'למחוק את כל ' + all.length + ' המיילים';
+    b.addEventListener('click', async () => {
+      if (!confirm('למחוק את כל ' + all.length + ' המיילים שסומנו "לא קשור", עם הקבצים שלהם? אי אפשר לבטל. בתיבת המייל (Gmail) הם נשארים.')) return;
+      b.disabled = true; let n = 0;
+      try { for (let r; ;) { r = await api('POST', '', { op: 'inbox', do: 'empty' }); n += r.mails; if (!r.left || !r.mails) break; } ctx.toast(n === 1 ? 'נמחק מייל אחד' : 'נמחקו ' + n + ' מיילים'); } catch (e) { fail(e); }
+      try { await load(); draw(pg); } catch (e) { fail(e); }
+    });
+    list.append(c);
+  }
   for (const x of all.slice(0, shown)) list.append(row(pg, x));
   if (all.length > shown) { const b = h('<button class="btn btn--line" type="button">להראות עוד</button>'); b.addEventListener('click', () => { shown += 60; rows(pg, list); }); list.append(b); }
 }
@@ -71,6 +82,7 @@ function row(pg, x) {
     el.classList.add('mi--busy');
     try { const r = await api('POST', '', { op: 'inbox', id: x.id, ...body }); openId = pickId = null; await load(); ctx.toast(typeof ok === 'function' ? ok(r.item) : ok); draw(pg); } catch (e) { el.classList.remove('mi--busy'); fail(e); }
   };
+  const gone = () => btn('למחוק', 'btn--danger', () => { if (confirm('למחוק את המייל הזה מהמערכת, עם הקבצים שלו? אי אפשר לבטל. בתיבת המייל (Gmail) הוא נשאר.')) run({ do: 'delete' }, 'נמחק'); });
   const filedTo = it => 'נכנס ל' + (it.cards || []).map(c => c.name).filter(Boolean)[0];
   const other = t => btn(t, 'btn--line', () => { pickId = pickId === x.id ? null : x.id; draw(pg); });
   const skip = () => btn('לא קשור', 'btn--line', () => run({ do: 'skip' }, 'הועבר ל"לא קשור". אפשר להחזיר'));
@@ -84,13 +96,13 @@ function row(pg, x) {
     act.append(h(`<p class="mi__q">${gc.length === 1 ? `זה של ${esc(cardTxt(gc[0]))}?` : names.length === 1 ? `זה של ${esc(names[0])}. לאיזה אירוע?` : 'של איזה מקום זה?'}${x.why ? `<small>${esc(x.why)}</small>` : ''}</p>`));
     if (gc.length === 1) act.append(btn('כן, להכניס', 'btn--gold', () => run({ do: 'file', cards: gc }, filedTo)));
     else { for (const c of gc) act.append(btn(names.length === 1 ? c.title : cardTxt(c), 'btn--gold', () => run({ do: 'file', cards: [c] }, filedTo))); if (names.length === 1) act.append(btn('לכולם', 'btn--line', () => run({ do: 'file', cards: gc }, filedTo))); }
-    act.append(other('מקום אחר'), skip());
+    act.append(other('מקום אחר'), skip(), gone());
   } else if (x.state === 'skip') {
     if (x.why) act.append(h(`<p class="mi__q"><small>${esc(x.why)}</small></p>`));
-    act.append(btn('להחזיר', 'btn--line', () => run({ do: 'restore' }, 'חזר ל"מחכים לך"')));
+    act.append(btn('להחזיר', 'btn--line', () => run({ do: 'restore' }, 'חזר ל"מחכים לך"')), gone());
   } else {
     act.append(h(`<p class="mi__q">${x.state === 'new' ? `מקום חדש${g?.name ? ': ' + esc(g.name) : ''}. לפתוח לו כרטיס?` : 'לא ברור של מי זה.'}${x.why ? `<small>${esc(x.why)}</small>` : ''}</p>`));
-    act.append(other(x.state === 'new' ? 'לפתוח כרטיס או לבחור מקום' : 'לבחור מקום'), skip());
+    act.append(other(x.state === 'new' ? 'לפתוח כרטיס או לבחור מקום' : 'לבחור מקום'), skip(), gone());
   }
   const more = el.querySelector('.mi__more');
   if (pickId === x.id) more.append(picker(x, run, filedTo));

@@ -7,8 +7,9 @@
 //                    fileup    an upload token for an attachment (kept in Blob storage, so everyone can open it)
 //                    filedone  the attachment's address, also replaces an old Drive link everywhere
 // Admin:  GET ?inbox=1   GET ?inboxItem=<id>   POST { op:'inbox', do:'file'|'new'|'skip'|'restore', … }
+import { del } from '@vercel/blob';
 export const INBOX_SEE = ['cad5d8ff-c32d-4df9-918e-38cfd1d315d8'];   // the owner and מעיין
-const KI = { idx: 'hs:inbox', body: 'hs:inbox:b', from: 'hs:senders', files: 'hs:mfiles' };
+const KI = { idx: 'hs:inbox', body: 'hs:inbox:b', from: 'hs:senders', files: 'hs:mfiles', gone: 'hs:inbox:gone' };
 const STATES = ['filed', 'ask', 'new', 'skip'];
 const BLOB = /^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\/hotels\/[\w.\-\/%]+$/i;
 const TYPES = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'application/msword': 'doc', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx', 'application/vnd.ms-excel': 'xls', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx', 'text/plain': 'txt', 'text/csv': 'csv' };
@@ -71,7 +72,7 @@ export function inboxOf(d) {
   /** A mail that reached a card some other way (a reply in a thread, a search by address): also kept on the page. */
   async function note(x, card) {
     const id = str(x.msgId, 80);
-    if (!id || x.out) return;
+    if (!id || x.out || await kv.hget(KI.gone, id)) return;
     const old = await getJ(KI.idx, id);
     if (old) { if (old.state !== 'skip' && !(old.cards || []).some(c => c.hotelId === card.hotelId)) { old.cards = [...(old.cards || []), card]; old.state = 'filed'; await setJ(KI.idx, id, old); } return; }
     const item = { id, src: 'mail', at: str(x.at, 40) || now(), from: str(x.from, 200), email: mailOf(x.from), subject: str(x.subject, 200), snip: str(x.body, 200), threadId: str(x.threadId, 80), files: cleanFiles(x.files), state: 'filed', cards: [card], by: 'auto', read: true, need: false, put: now() };
@@ -80,7 +81,7 @@ export function inboxOf(d) {
   }
   /** A document a place sent on WhatsApp. */
   async function waDoc({ id, phone, from, url, name, mime, at, cards, text }) {
-    if (await getJ(KI.idx, id)) return;
+    if (await getJ(KI.idx, id) || await kv.hget(KI.gone, id)) return;
     const item = { id, src: 'wa', at, from: from || phone, email: '', subject: name, snip: str(text, 200), threadId: '', files: [{ name, url, mime }], state: 'filed', cards, by: 'auto', put: now() };
     await saveItem(item, { text: text || '' });
   }
@@ -113,7 +114,7 @@ export function inboxOf(d) {
         have.add(f.url); drive.push({ url: f.url, name: f.name });
       }
     }
-    return { seen: all.filter(x => x.src === 'mail').map(x => x.id).slice(-3000), rules, read, events, drive };
+    return { seen: all.filter(x => x.src === 'mail').map(x => x.id).slice(-3000).concat(Object.keys((await kv.hgetall(KI.gone)) || {}).slice(-3000)), rules, read, events, drive };
   }
 
   async function script(req, res, what, userId, b) {
@@ -144,7 +145,7 @@ export function inboxOf(d) {
       const out = [];
       for (const x of (Array.isArray(b.items) ? b.items : []).slice(0, 12)) {
         const id = str(x.id, 80);
-        if (!/^[\w-]{6,80}$/.test(id) || await getJ(KI.idx, id)) continue;
+        if (!/^[\w-]{6,80}$/.test(id) || await getJ(KI.idx, id) || await kv.hget(KI.gone, id)) continue;
         const email = mailOf(x.from);
         const item = { id, src: 'mail', at: str(x.at, 40) || now(), from: str(x.from, 200), email, subject: str(x.subject, 200), snip: str(x.body, 200), threadId: str(x.threadId, 80), files: cleanFiles(x.files), why: str(x.why, 240), cards: [], by: 'auto', put: now(), state: pick(x.state, STATES, 'ask') };
         const body = { text: str(x.body, 12000), applied: [] };
@@ -180,6 +181,19 @@ export function inboxOf(d) {
     return send(res, 400, { error: 'what' });
   }
 
+  /** owner 2.12: deletes mails that are not needed (text, what was read, files in our storage). Gmail itself is not touched.
+   *  Only their ids stay, so the robot does not bring them back. A file that a card (or another mail) uses is kept. */
+  async function remove(list) {
+    const ids = new Set(list.map(x => x.id)), used = new Set();
+    for (const x of await allJ(KI.idx)) if (!ids.has(x.id)) for (const f of x.files || []) used.add(f.url);
+    for (const sv of await allJ(K.surveys)) for (const h of await allJ(K.hotels(sv.id))) for (const l of h.log || []) for (const f of l.files || []) used.add(f.url);
+    const urls = [...new Set(list.flatMap(x => (x.files || []).map(f => f.url)))].filter(u => BLOB.test(u) && /\/hotels\/mail\//.test(u) && !used.has(u));
+    if (urls.length) await del(urls);
+    if (urls.length) for (const [k, v] of Object.entries((await kv.hgetall(KI.files)) || {})) if (urls.some(u => v.includes(u))) await kv.hdel(KI.files, k);
+    for (const x of list) { await kv.hset(KI.gone, x.id, now().slice(0, 10)); await kv.hdel(KI.body, x.id); await kv.hdel(KI.idx, x.id); }
+    return { mails: list.length, files: urls.length };
+  }
+
   async function admin(req, res, s, q, body) {
     if (s.r !== 'owner' && !INBOX_SEE.includes(s.id)) return send(res, 403, { error: 'forbidden' });
     if (req.method === 'GET' && q('inboxItem')) {
@@ -206,11 +220,21 @@ export function inboxOf(d) {
       const ping = (await getJ(K.users, 'owner'))?.ping || null;
       return send(res, 200, { items: items.slice(0, 600), counts, places, events, ping });
     }
+    // every "not related" mail at once (up to 150 in one go; the page goes on until none is left)
+    if (body.do === 'empty') {
+      const all = (await allJ(KI.idx)).filter(x => x.state === 'skip');
+      const r = await remove(all.slice(0, 150));
+      return send(res, 200, { ok: true, ...r, left: Math.max(0, all.length - 150) });
+    }
     // POST { op: 'inbox', do, id, cards, name, surveyId }
     const item = await getJ(KI.idx, str(body.id, 80));
     if (!item) return send(res, 404, { error: 'not-found' });
     const bd = (await getJ(KI.body, item.id)) || { text: '' };
     const act = pick(body.do, ['file', 'new', 'skip', 'restore'], '');
+    if (body.do === 'delete') {   // a mail that is in a card is first taken out of it ("not related")
+      if (item.state === 'filed') return send(res, 400, { error: 'filed' });
+      return send(res, 200, { ok: true, ...(await remove([item])) });
+    }
     if (act === 'file') {
       const cards = (Array.isArray(body.cards) ? body.cards : []).slice(0, 10).map(c => ({ surveyId: str(c.surveyId, 40), hotelId: str(c.hotelId, 40) }));
       let ok = cards.length > 0;
