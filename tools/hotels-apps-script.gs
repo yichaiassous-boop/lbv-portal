@@ -831,7 +831,7 @@ function genWeb(payload) {
   // owner 19.11: a light model writes poor Hebrew, so every strong model is tried on every key before a light one
   for (const m of WEB_MODELS.filter((x, i, a) => a.indexOf(x) === i)) {
     for (let k = 0; k < keys.length; k++) {
-      if (elapsed() > 200 || GEM_LOST > 100) { console.log(GEM_LOST > 100 ? 'gemini: busy, next run' : 'gemini: out of time, next run'); return { code: code || 503, body: body || 'out of time' }; }   // owner 19.11: never let one recording run the robot into the 6-minute limit
+      if (elapsed() > 140 || GEM_LOST > 100) { console.log(GEM_LOST > 100 ? 'gemini: busy, next run' : 'gemini: out of time, next run'); return { code: code || 503, body: body || 'out of time' }; }   // owner 19.11: never let one recording run the robot into the 6-minute limit
       const t0 = Date.now();
       const r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + m + ':generateContent', {
         method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: { 'x-goog-api-key': keys[k] }, payload: textFor(keys[k]),
