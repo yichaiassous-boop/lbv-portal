@@ -702,24 +702,31 @@ function inboxSort(st) {
   let pg = {}; try { pg = JSON.parse(props().getProperty('INBOX_PAGE') || '{}') || {}; } catch (e) {}
   if (pg.day !== day) pg = { day: day, n: 0 };
   const q = 'newer_than:60d -in:sent -in:drafts -in:chats -category:promotions -category:social';
-  const threads = GmailApp.search(q, 0, 15), older = pg.n < 0 ? [] : GmailApp.search(q, 15 + pg.n * 25, 25);
-  const all = threads.concat(older), msgsOf = all.length ? GmailApp.getMessagesForThreads(all) : [];
+  const threads = GmailApp.search(q, 0, 12), older = pg.n < 0 ? [] : GmailApp.search(q, 12 + pg.n * 20, 20);
+  // a thread already gone through (and nothing new in it) is not opened again: opening mails is slow
+  const cache = CacheService.getScriptCache(), tk = t => 'it' + t.getId() + t.getLastMessageDate().getTime();
+  const all = threads.concat(older), hit = all.length ? cache.getAll(all.map(tk)) : {};
   for (let ti = 0; ti < all.length; ti++) {
-    const t = all[ti];
-    for (const msg of msgsOf[ti]) {
+    const t = all[ti], k = tk(t);
+    if (hit[k] || elapsed() > 60) continue;
+    let fresh = 0;
+    for (const msg of t.getMessages()) {
       const id = msg.getId();
       if (known[id]) continue;
       known[id] = 1;
       const from = msg.getFrom();
       if (from.toLowerCase().indexOf(me) >= 0 || msg.isDraft() || msg.isInTrash() || msg.getDate().getTime() < Date.now() - 62 * 864e5) { junk.push(id); continue; }
       if (/noreply|no-reply|donotreply|newsletter|mailer-daemon|notification|@google\.com|@accounts\.google|facebookmail|linkedin|@vercel|@github|@oracle|paypal|@apple\.com/i.test(from)) { junk.push(id); continue; }
+      fresh++;
       mails.push({ t: t, msg: msg });
-      if (mails.length >= 8) break;
+      if (mails.length >= 5) break;
     }
-    if (mails.length >= 8) break;
+    if (!fresh) cache.put(k, '1', 21600);
+    if (mails.length >= 5) break;
   }
+  console.log('inboxSort: ' + all.length + ' threads, ' + mails.length + ' new, ' + Math.round(elapsed()) + 's');
   props().setProperty('INBOX_JUNK', JSON.stringify(junk.slice(-380)));   // a script property holds 9 KB
-  if (!mails.length) { if (pg.n >= 0) { pg.n = older.length < 25 ? -1 : pg.n + 1; props().setProperty('INBOX_PAGE', JSON.stringify(pg)); } return; }
+  if (!mails.length) { if (pg.n >= 0) { pg.n = older.length < 20 ? -1 : pg.n + 1; props().setProperty('INBOX_PAGE', JSON.stringify(pg)); } return; }
   const places = st.inboxPlaces || [], rules = {}; (ib.rules || []).forEach(r => { rules[r.email] = r; });
   const addr = m => (m.msg.getFrom().match(/[^\s<>"]+@[^\s<>"]+/) || [''])[0].toLowerCase();
   const prompt = [
@@ -736,15 +743,16 @@ function inboxSort(st) {
     'PLACES:', places.map((p, i) => i + '. ' + p.name + (p.city ? ' (' + p.city + ')' : '') + (p.contact ? ', contact: ' + p.contact : '') + (p.site ? ', site: ' + p.site : '') + (p.email ? ', e-mail: ' + p.email : '')).join('\n'),
     '',
     'E-MAILS:',
-    mails.map((m, i) => { const r = rules[addr(m)]; return '#' + i + '\nFrom: ' + m.msg.getFrom() + '\nDate: ' + m.msg.getDate().toISOString() + '\nSubject: ' + m.msg.getSubject() + (r && r.place ? '\n(known: this address wrote before for "' + r.place + '")' : r && r.skip ? '\n(known: we marked this address as not related)' : '') + '\nFiles: ' + m.msg.getAttachments({ includeInlineImages: false }).map(a => a.getName()).join(', ') + '\n' + m.msg.getPlainBody().slice(0, 1800); }).join('\n\n----\n\n'),
+    mails.map((m, i) => { const r = rules[addr(m)]; return '#' + i + '\nFrom: ' + m.msg.getFrom() + '\nDate: ' + m.msg.getDate().toISOString() + '\nSubject: ' + m.msg.getSubject() + (r && r.place ? '\n(known: this address wrote before for "' + r.place + '")' : r && r.skip ? '\n(known: we marked this address as not related)' : '') + '\nFiles: ' + m.msg.getAttachments({ includeInlineImages: false }).map(a => a.getName()).join(', ') + '\n' + m.msg.getPlainBody().slice(0, 1500); }).join('\n\n----\n\n'),
   ].join('\n');
   const schema = { type: 'OBJECT', properties: { mails: { type: 'ARRAY', items: { type: 'OBJECT', properties: { mail: { type: 'INTEGER' }, kind: { type: 'STRING', enum: ['place', 'newplace', 'other'] }, place: { type: 'INTEGER' }, event: { type: 'INTEGER' }, sure: { type: 'BOOLEAN' }, name: { type: 'STRING' }, city: { type: 'STRING' }, phone: { type: 'STRING' }, why: { type: 'STRING' } }, required: ['mail', 'kind', 'place', 'event', 'sure'] } } }, required: ['mails'] };
   let res;
   try { res = gemini({ text: prompt }, 'Answer for every e-mail.', schema); } catch (e) { console.error('inboxSort gemini', e); return; }   // nothing is marked: asked again next run
-  const items = [], put = {};
+  console.log('inboxSort: sorted ' + Math.round(elapsed()) + 's');
+  const put = {};
   for (const x of (res && res.mails) || []) {
     const m = mails[x.mail];
-    if (!m || put[x.mail] || elapsed() > 240) continue;
+    if (!m || put[x.mail] || elapsed() > 200) continue;   // the rest on the next run
     put[x.mail] = 1;
     const p = x.kind === 'place' ? places[x.place] : null, ev = (ib.events || [])[x.event];
     let state = 'ask', cards = [];
@@ -755,14 +763,14 @@ function inboxSort(st) {
     } else if (x.kind === 'newplace') state = 'new';
     else if (x.kind === 'other') state = x.sure ? 'skip' : 'ask';
     const fl = state === 'skip' ? [] : mailFiles(m.msg);
-    items.push({ id: m.msg.getId(), threadId: m.t.getId(), at: m.msg.getDate().toISOString(), from: m.msg.getFrom(), subject: m.msg.getSubject(), body: m.msg.getPlainBody().slice(0, 12000), files: fl.map(f => ({ name: f.name, url: f.url, mime: f.mime })), state: state, cards: cards, why: x.why || '',
-      guess: state === 'skip' ? null : { name: p ? p.name : x.name || '', city: p ? p.city : x.city || '', phone: x.phone || '', surveyId: ev ? ev.id : '' } });
+    site('post', 'inboxput', { items: [{ id: m.msg.getId(), threadId: m.t.getId(), at: m.msg.getDate().toISOString(), from: m.msg.getFrom(), subject: m.msg.getSubject(), body: m.msg.getPlainBody().slice(0, 12000), files: fl.map(f => ({ name: f.name, url: f.url, mime: f.mime })), state: state, cards: cards, why: x.why || '',
+      guess: state === 'skip' ? null : { name: p ? p.name : x.name || '', city: p ? p.city : x.city || '', phone: x.phone || '', surveyId: ev ? ev.id : '' } }] });
+    console.log('inboxSort: ' + state + ' ' + fl.length + ' files ' + Math.round(elapsed()) + 's');
   }
-  if (items.length) site('post', 'inboxput', { items: items });
-  console.log('inboxSort: ' + items.map(i => i.state).join(' '));
 }
 function inboxReads(st) {
-  let list = ((st.inbox || {}).read || []);
+  const list = ((st.inbox || {}).read || []);
+  if (list.length) console.log('inboxReads: ' + list.length + ' waiting');
   for (const it of list.slice(0, 2)) {
     if (elapsed() > 120) return;
     let result = null, error = '';
