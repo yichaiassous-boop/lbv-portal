@@ -63,8 +63,9 @@ let T0 = Date.now();
 const elapsed = () => (Date.now() - T0) / 1000;
 /** owner 24.11: what this run did, sent to the site at the end (the "מצב הרובוט" card). */
 var HEALTH = { gem: { ok: 0, busy: 0, quota: 0 }, errors: [] };
+var GEM_LOST = 0;
 function tick() {
-  T0 = Date.now();
+  T0 = Date.now(); GEM_LOST = 0;
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(1000)) return;
   HEALTH = { gem: { ok: 0, busy: 0, quota: 0 }, errors: [] };
@@ -88,8 +89,11 @@ function tick() {
     try { mailScans(Object.assign({}, st, { mailScan: (st.mailScan || []).filter(m => m.ask) })); } catch (e) { console.error('mailAsk', e); }
     try { phoneTexts(st); } catch (e) { console.error('phoneTexts', e); }   // owner 24.11: calls the phone transcribed itself
     step('inbox');
-    try { inboxReads(st); } catch (e) { console.error('inboxReads', e); }
-    try { inboxSort(st); } catch (e) { console.error('inboxSort', e); }   // owner 2.12: every mail is brought, sorted and kept ("דואר נכנס")
+    try { driveCopies(st); } catch (e) { console.error('driveCopies', e); }   // quick, no Gemini
+    // owner 2.12: every mail is brought, sorted and kept ("דואר נכנס"). Who goes first changes every run, so a busy Gemini never starves one of them
+    const ib = [['inboxReads', inboxReads], ['inboxSort', inboxSort]];
+    if (Math.floor(Date.now() / 300000) % 2) ib.reverse();
+    ib.forEach(x => { try { x[1](st); } catch (e) { console.error(x[0], e); } });
     step('ilan');
     try { ilanOld(st); } catch (e) { console.error('ilanOld', e); }   // owner 19.11: Ilan's calls first
     try { ilanMerge(st); } catch (e) { console.error('ilanMerge', e); }   // owner 24.11: the same request from several calls = one task (once)
@@ -107,7 +111,6 @@ function tick() {
     try { parses(st); } catch (e) { console.error('parses', e); }
     step('mailScans');
     try { mailScans(Object.assign({}, st, { mailScan: (st.mailScan || []).filter(m => !m.ask) })); } catch (e) { console.error('mailScans', e); }
-    try { driveCopies(st); } catch (e) { console.error('driveCopies', e); }
     step('web');
     try { webLooks(st); } catch (e) { console.error('webLooks', e); }
     step('funMails');
@@ -828,13 +831,15 @@ function genWeb(payload) {
   // owner 19.11: a light model writes poor Hebrew, so every strong model is tried on every key before a light one
   for (const m of WEB_MODELS.filter((x, i, a) => a.indexOf(x) === i)) {
     for (let k = 0; k < keys.length; k++) {
-      if (elapsed() > 200) { console.log('gemini: out of time, next run'); return { code: code || 503, body: body || 'out of time' }; }   // owner 19.11: never let one recording run the robot into the 6-minute limit
+      if (elapsed() > 200 || GEM_LOST > 100) { console.log(GEM_LOST > 100 ? 'gemini: busy, next run' : 'gemini: out of time, next run'); return { code: code || 503, body: body || 'out of time' }; }   // owner 19.11: never let one recording run the robot into the 6-minute limit
+      const t0 = Date.now();
       const r = UrlFetchApp.fetch('https://generativelanguage.googleapis.com/v1beta/models/' + m + ':generateContent', {
         method: 'post', contentType: 'application/json', muteHttpExceptions: true, headers: { 'x-goog-api-key': keys[k] }, payload: textFor(keys[k]),
       });
       code = r.getResponseCode(); body = r.getContentText();
       if (code < 300) HEALTH.gem.ok++; else if (code === 429) HEALTH.gem.quota++; else if (code === 503) HEALTH.gem.busy++;
       if (code < 300 || (code !== 429 && code !== 503 && code !== 404)) return { code: code, body: body };
+      GEM_LOST += (Date.now() - t0) / 1000;   // owner 2.12: seconds this run waited for a busy Gemini
       console.log('gemini key ' + (k + 1) + ': ' + m + ' ' + code + (payload.tools ? ' (search)' : ''));
     }
   }
