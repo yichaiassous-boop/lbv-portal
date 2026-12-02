@@ -88,8 +88,8 @@ function tick() {
     try { mailScans(Object.assign({}, st, { mailScan: (st.mailScan || []).filter(m => m.ask) })); } catch (e) { console.error('mailAsk', e); }
     try { phoneTexts(st); } catch (e) { console.error('phoneTexts', e); }   // owner 24.11: calls the phone transcribed itself
     step('inbox');
-    try { inboxSort(st); } catch (e) { console.error('inboxSort', e); }   // owner 2.12: every mail is brought, sorted and kept ("דואר נכנס")
     try { inboxReads(st); } catch (e) { console.error('inboxReads', e); }
+    try { inboxSort(st); } catch (e) { console.error('inboxSort', e); }   // owner 2.12: every mail is brought, sorted and kept ("דואר נכנס")
     step('ilan');
     try { ilanOld(st); } catch (e) { console.error('ilanOld', e); }   // owner 19.11: Ilan's calls first
     try { ilanMerge(st); } catch (e) { console.error('ilanMerge', e); }   // owner 24.11: the same request from several calls = one task (once)
