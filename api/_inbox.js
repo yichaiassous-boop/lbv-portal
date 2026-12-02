@@ -198,7 +198,7 @@ export function inboxOf(d) {
   async function fresh(items) {
     const done = (await kv.hgetall(KI.files)) || {};
     for (const x of items) for (const f of x.files || []) {
-      if (!/^https://(drive|docs)./.test(f.url || '')) continue;
+      if (!(f.url || '').startsWith('https://drive.google.com/') && !(f.url || '').startsWith('https://docs.google.com/')) continue;
       let v = done['d' + sha(f.url).slice(0, 24)];
       try { v = typeof v === 'string' ? JSON.parse(v) : v; } catch { v = null; }
       if (v?.url) { f.drive = f.url; f.url = v.url; }
