@@ -194,11 +194,24 @@ export function inboxOf(d) {
     return { mails: list.length, files: urls.length };
   }
 
+  /** A file that was copied from Drive opens from our storage in the list of mails too. */
+  async function fresh(items) {
+    const done = (await kv.hgetall(KI.files)) || {};
+    for (const x of items) for (const f of x.files || []) {
+      if (!/^https://(drive|docs)./.test(f.url || '')) continue;
+      let v = done['d' + sha(f.url).slice(0, 24)];
+      try { v = typeof v === 'string' ? JSON.parse(v) : v; } catch { v = null; }
+      if (v?.url) { f.drive = f.url; f.url = v.url; }
+    }
+    return items;
+  }
+
   async function admin(req, res, s, q, body) {
     if (s.r !== 'owner' && !INBOX_SEE.includes(s.id)) return send(res, 403, { error: 'forbidden' });
     if (req.method === 'GET' && q('inboxItem')) {
       const item = await getJ(KI.idx, str(q('inboxItem'), 80));
       if (!item) return send(res, 404, { error: 'not-found' });
+      await fresh([item]);
       const bd = (await getJ(KI.body, item.id)) || {};
       let result = bd.result || null;
       if (!result && item.cards?.[0]) {   // came the old way: what was read is on the card
@@ -209,7 +222,7 @@ export function inboxOf(d) {
       return send(res, 200, { ...item, text: bd.text || '', result, err: bd.err || '' });
     }
     if (req.method === 'GET') {
-      const items = (await allJ(KI.idx)).sort((a, b) => String(b.at).localeCompare(String(a.at)));
+      const items = await fresh((await allJ(KI.idx)).sort((a, b) => String(b.at).localeCompare(String(a.at))));
       const places = [];
       for (const sv of await allJ(K.surveys)) {
         if (!cardLive(sv) || sv.archived) continue;

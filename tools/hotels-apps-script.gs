@@ -166,7 +166,7 @@ function recordings(st) {
   files.sort((a, b) => a.getDateCreated() - b.getDateCreated());
   let done = 0;
   for (const f of files) {
-    if (done >= MAX_PER_RUN || (done && elapsed() > 110) || elapsed() > 170) return;   // the rest next run (SINCE stays at the last one handled)
+    if (done >= MAX_PER_RUN || (done && elapsed() > 60) || elapsed() > 100) return;   // the rest next run (SINCE stays at the last one handled)
     const at = recordedAt(f);
     // owner 19.11: a call with Ilan → what he asks for + tasks (never a hotel)
     if (ilanFor(st, f, at)) {
