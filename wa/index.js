@@ -313,7 +313,12 @@ async function commands() {
 
 async function main() {
   if (!storeReady()) { console.error('KV_REST_API_URL / KV_REST_API_TOKEN missing'); process.exit(1); }
-  KEY = await portalKey();
+  // Redis budget 25.12: if the store does not answer at start (e.g. the free plan is suspended for the month),
+  // wait quietly and try again every 10 minutes instead of crashing and being restarted every 10 seconds.
+  for (;;) {
+    try { KEY = await portalKey(); break; }
+    catch (e) { log.error('store not available (' + e.message + '), trying again in 10 minutes'); await new Promise(ok => setTimeout(ok, 10 * 60e3)); }
+  }
   await setState({ state: 'starting' });
   if (READ) await refreshKnown(true);
   await connect();
