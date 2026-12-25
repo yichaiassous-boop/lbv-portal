@@ -1,6 +1,8 @@
 import { hasArea } from './_areas.js';
 import { isAuthed, can, storageReady, readBody } from './_lib.js';
 import { LEADS, leadsReady, saveLead, deleteLead, updateLead, loadLeads } from './_leads.js';
+import crypto from 'node:crypto';
+import { redis, redisReady } from './_redis.js';
 
 // People who left details on the site, kept in the PRIVATE store:
 //   type "signup": "tell me first" sign-ups for updates (consent required, used for mailings)
@@ -9,6 +11,14 @@ import { LEADS, leadsReady, saveLead, deleteLead, updateLead, loadLeads } from '
 // GET    admin:  everything, newest first.
 // PATCH  admin:  ?id=leads/...  body { handled: true|false }
 // DELETE admin:  ?id=leads/...
+// Audit 1.12: at most 6 forms an hour from one address (spam). Only a hash of the address is kept, for an hour.
+const PER_HOUR = 6;
+async function tooMany(req) {
+  if (!redisReady()) return false;
+  const ip = String(req.headers['x-vercel-forwarded-for'] || req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '').split(',')[0].trim();
+  const key = 'leads:rate:' + crypto.createHash('sha256').update(ip + '|lbv').digest('hex').slice(0, 24);
+  try { const [n] = await redis([['INCR', key], ['EXPIRE', key, 3600]]); return Number(n) > PER_HOUR; } catch (e) { return false; }
+}
 const clean = (v, max) => String(v ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, max);
 
 export default async function handler(req, res) {
@@ -19,6 +29,7 @@ export default async function handler(req, res) {
     let b;
     try { b = await readBody(req); } catch (e) { return res.status(400).json({ error: 'bad-json' }); }
     if (b.website) return res.status(200).json({ ok: true }); // honeypot: bots fill hidden fields
+    if (await tooMany(req)) return res.status(429).json({ error: 'too-many' });
     const at = new Date().toISOString();
     if (b.type === 'quote') {
       const lead = {

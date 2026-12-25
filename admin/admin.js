@@ -56,7 +56,20 @@ const docs = {};      // the site's own pages (he/fr/en), scanned: the originals
 let maps = {};
 
 /* ---------- small UI helpers ---------- */
+/* Redis budget 25.12: when the data store refuses (the API answers 503 { error: "db-down" }), every error toast of
+   every page becomes one clear message, shown once every 2 minutes, instead of a repeated "משהו השתבש". */
+const DB_DOWN = 'מאגר הנתונים לא זמין כרגע. הנתונים שמורים, נסו שוב מאוחר יותר';
+let dbDownAt = 0, dbToldAt = 0;
+{
+  const fetch0 = window.fetch.bind(window);
+  window.fetch = async (...a) => {
+    const r = await fetch0(...a);
+    if (r.status === 503 && /\/api\//.test(String(a[0]?.url || a[0]))) { try { if ((await r.clone().json()).error === 'db-down') dbDownAt = Date.now(); } catch (e) {} }
+    return r;
+  };
+}
 function toast(text, kind = 'ok') {
+  if (kind === 'err' && Date.now() - dbDownAt < 120e3) { if (Date.now() - dbToldAt < 120e3) return; dbToldAt = Date.now(); text = DB_DOWN; }
   const t = $('#toast');
   t.textContent = text; t.className = `toast toast--${kind}`; t.hidden = false;
   clearTimeout(toast.t); toast.t = setTimeout(() => { t.hidden = true; }, 3800);

@@ -20,6 +20,7 @@ import { isAuthed, readBody } from './_lib.js';
 import { hotelsReady, kv, getJ, setJ, allJ } from './_hotels.js';
 import { screensState, screensChange, openTicket } from './_screens.js';
 import { areasOf } from './_areas.js';
+import { readBudget } from './_redis.js';
 
 const K = { events: 'ev:all' };
 const KINDS = ['wedding', 'barmitzvah', 'batmitzvah', 'shabbat', 'gala', 'holiday', 'show', 'other'];
@@ -70,7 +71,9 @@ export default async function eventsHandler(req, res) {
     if (req.method === 'GET') {
       if (!may.events) return send(res, 403, { error: 'forbidden' });
       const events = (await allJ(K.events)).sort((a, b) => (a.date + (a.time || '')).localeCompare(b.date + (b.time || '')));
-      return send(res, 200, { me: { name: who, role }, can: may, events });
+      // Redis budget 25.12: the owner sees on the app's home when the month's free plan runs low
+      const budget = role === 'owner' ? await readBudget().catch(() => null) : null;
+      return send(res, 200, { me: { name: who, role }, can: may, events, budget: budget && budget.level ? budget : undefined });
     }
     if (req.method === 'POST' && ['screens', 'open'].includes(body.op)) {
       if (!may.remote) return send(res, 403, { error: 'forbidden' });

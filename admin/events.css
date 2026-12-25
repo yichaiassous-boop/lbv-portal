@@ -87,7 +87,7 @@
 .lbv-app .ab a svg { width: 24px; height: 24px; }
 .lbv-app .ab a[aria-current] { color: var(--night); background: var(--gold-2); }
 .lbv-app .main { padding-bottom: calc(90px + env(safe-area-inset-bottom)); }
-.lbv-app .toast { bottom: calc(84px + env(safe-area-inset-bottom)); }
+.lbv-app .toast { top: auto; bottom: calc(84px + env(safe-area-inset-bottom)); }   /* Redis budget 25.12: top:auto (see app.css) */
 .lbv-app .pagehead { display: none; }
 .lbv-app .hb__brand b::after { content: none; }
 .ah-who { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 14px; background: #fff; color: var(--ink-2); font-size: .9rem; }

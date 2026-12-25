@@ -1,5 +1,6 @@
 // The shared store (the same Upstash Redis as the portal), over its REST API.
 // The WhatsApp login is kept here too, so the service can move to another server without scanning again.
+import crypto from 'node:crypto';
 import { proto, initAuthCreds, BufferJSON } from '@whiskeysockets/baileys';
 
 const url = () => (process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL || '').replace(/\/$/, '');
@@ -30,9 +31,14 @@ export const allJ = async h => { const a = (await cmd('HGETALL', h)) || []; cons
 
 /** The WhatsApp login (like useMultiFileAuthState, but in the store: hash "wl:auth"). */
 const AUTH = 'wl:auth';
+// Redis budget 25.12: remember (as a short hash) what each login field holds in the store and never write the same value
+// again; reading several keys is one HMGET (one command) instead of one HGET per key.
+const inStore = new Map();
+const sig = s => crypto.createHash('sha1').update(s).digest('base64');
 export async function authState() {
-  const read = async f => { const v = await cmd('HGET', AUTH, f); return v ? JSON.parse(v, BufferJSON.reviver) : null; };
-  const creds = (await read('creds')) || initAuthCreds();
+  const raw = await cmd('HGET', AUTH, 'creds');
+  const creds = raw ? JSON.parse(raw, BufferJSON.reviver) : initAuthCreds();
+  if (raw) inStore.set('creds', sig(raw));
   return {
     state: {
       creds,
@@ -40,8 +46,10 @@ export async function authState() {
         get: async (type, ids) => {
           const out = {};
           if (!ids.length) return out;
-          const vals = await redis(ids.map(id => ['HGET', AUTH, `${type}-${id}`]));
+          const vals = [];
+          for (let i = 0; i < ids.length; i += 200) vals.push(...((await cmd('HMGET', AUTH, ...ids.slice(i, i + 200).map(id => `${type}-${id}`))) || []));
           ids.forEach((id, i) => {
+            if (vals[i]) inStore.set(`${type}-${id}`, sig(vals[i]));
             let v = vals[i] ? JSON.parse(vals[i], BufferJSON.reviver) : null;
             if (type === 'app-state-sync-key' && v) v = proto.Message.AppStateSyncKeyData.fromObject(v);
             out[id] = v;
@@ -49,16 +57,25 @@ export async function authState() {
           return out;
         },
         set: async data => {
-          const c = [];
+          const c = [], done = [];
           for (const type in data) for (const id in data[type]) {
-            const v = data[type][id];
-            c.push(v ? ['HSET', AUTH, `${type}-${id}`, JSON.stringify(v, BufferJSON.replacer)] : ['HDEL', AUTH, `${type}-${id}`]);
+            const v = data[type][id], f = `${type}-${id}`;
+            if (!v) { c.push(['HDEL', AUTH, f]); done.push([f, null]); continue; }
+            const s = JSON.stringify(v, BufferJSON.replacer), h = sig(s);
+            if (inStore.get(f) === h) continue;   // unchanged: no write
+            c.push(['HSET', AUTH, f, s]); done.push([f, h]);
           }
           for (let i = 0; i < c.length; i += 200) await redis(c.slice(i, i + 200));
+          for (const [f, h] of done) { if (h) inStore.set(f, h); else inStore.delete(f); }
         },
       },
     },
-    saveCreds: () => cmd('HSET', AUTH, 'creds', JSON.stringify(creds, BufferJSON.replacer)),
+    saveCreds: async () => {
+      const s = JSON.stringify(creds, BufferJSON.replacer), h = sig(s);
+      if (inStore.get('creds') === h) return;   // unchanged: no write
+      await cmd('HSET', AUTH, 'creds', s);
+      inStore.set('creds', h);
+    },
   };
 }
-export const forgetLogin = () => cmd('DEL', AUTH);
+export const forgetLogin = () => { inStore.clear(); return cmd('DEL', AUTH); };

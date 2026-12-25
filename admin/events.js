@@ -313,9 +313,13 @@ export async function remotePage(pg, c) {
     $('.rc__prices', root).addEventListener('submit', e => { e.preventDefault(); const f = e.target; send('screens', { prices: { plaques: f.plaques.value, noms: f.noms.value, mots: f.mots.value, lettres: f.lettres.value } }, 'המחירים נשמרו'); });
     $('[data-new]', root).addEventListener('click', () => { if (confirm('להתחיל ערב חדש? הלהבה והריבועים יתרוקנו.')) send('screens', { newEvening: true }, 'התחיל ערב חדש'); });
   }
-  const tick = async () => { if (rBusy || document.hidden) return; try { const n = await get(); if (!document.body.contains(root)) { clearInterval(rTimer); return; } const sig = x => JSON.stringify({ ...x, now: 0 }); if (sig(n) === sig(rState)) return; rState = n; draw(); } catch (e) { if (e.message === 'forbidden') { root.innerHTML = '<p class="rc__wait">השלט פתוח רק לבעלים ולמנהלים.</p>'; clearInterval(rTimer); } } };
+  // Redis budget 25.12: live every 5 s (was 3 s; one MGET of 2 small keys); every 30 s when nobody touched the
+  // remote for 20 minutes, or when the month's free plan runs low (state.slow)
+  let rLast = 0, rTouch = Date.now();
+  root.addEventListener('pointerdown', () => { rTouch = Date.now(); rLast = 0; });
+  const tick = async () => { const gap = Date.now() - rTouch > 20 * 60e3 || rState?.slow ? 30e3 : 0; if (rBusy || document.hidden || Date.now() - rLast < gap) return; rLast = Date.now(); try { const n = await get(); if (!document.body.contains(root)) { clearInterval(rTimer); return; } const sig = x => JSON.stringify({ ...x, now: 0 }); if (sig(n) === sig(rState)) return; rState = n; draw(); } catch (e) { if (e.message === 'forbidden') { root.innerHTML = '<p class="rc__wait">השלט פתוח רק לבעלים ולמנהלים.</p>'; clearInterval(rTimer); } } };
   try { rState = await get(); draw(); } catch (e) { root.innerHTML = `<p class="rc__wait">${e.message === 'forbidden' ? 'השלט פתוח רק לבעלים ולמנהלים.' : 'אין חיבור למסכים כרגע. נסו שוב בעוד רגע.'}</p>`; return; }
-  rTimer = setInterval(tick, 3000);
+  rTimer = setInterval(tick, 5000);
 }
 
 /* ================= the home screen of the app ================= */
@@ -334,6 +338,10 @@ export async function appHome(pg, c, tiles) {
     <h1 class="ah__hi">${hello}${name ? ', ' + esc(name) : ''}</h1>
   </section>`);
   pg.append(head);
+  // Redis budget 25.12: the owner sees when this month's free plan of the data store runs low (from 70%)
+  if (data.budget?.level) pg.append(h(`<p class="ah-budget${data.budget.level >= 2 ? ' is-stop' : ''}" role="status">${data.budget.level >= 2
+    ? `מאגר הנתונים ניצל החודש ${esc(data.budget.pct)}% מהמכסה החינמית. כדי שלא ייעצר, הרובוט עובד רק פעם בחצי שעה והמסכים לא מתעדכנים לבד. בתחילת החודש הבא המכסה מתחילה מחדש.`
+    : `מאגר הנתונים ניצל החודש ${esc(data.budget.pct)}% מהמכסה החינמית. כדי שלא ייעצר, המסכים מתעדכנים לבד רק כל 5 דקות.`}</p>`));
   if (next) {
     const n = daysTo(next.date);
     const card = h(`<div class="inv-wrap"><button type="button" class="inv ev--${next.status}" data-ev="${esc(next.id)}">

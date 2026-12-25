@@ -44,7 +44,9 @@
 .lbv-app .ab a[aria-current] { color: #fff; background: rgba(255,255,255,.06); }
 .lbv-app .ab a[aria-current] svg { color: var(--gold); }
 .lbv-app .ab a[aria-current]::after { content: ""; position: absolute; top: 3px; width: 4px; height: 4px; border-radius: 50%; background: var(--gold); }
-.lbv-app .toast { bottom: calc(96px + env(safe-area-inset-bottom)); }
+.lbv-app .toast { top: auto; bottom: calc(96px + env(safe-area-inset-bottom)); }   /* Redis budget 25.12: top:auto, or top (admin.css) + bottom stretched it to the full height */
+.ah-budget { margin: 10px 4px 4px; padding: 12px 14px; border-radius: 12px; background: #fff6e0; border: 1px solid #e8c77a; color: var(--night); font-size: .95rem; line-height: 1.5; }
+.ah-budget.is-stop { background: #fdecea; border-color: #e3a29b; }
 
 /* ---------- home ---------- */
 .ah { margin: 2px 4px 2px; }

@@ -11,6 +11,7 @@ import funHandler from './_fun.js';
 import twinHandler from './_twin.js';
 import intakeHandler from './_intake.js';
 import walinkHandler from './_walink.js';
+import { redisScope } from './_redis.js';
 const sameTok = (a, b) => { const x = Buffer.from(String(a ?? '')), y = Buffer.from(String(b ?? '')); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 
 // Quotes (הצעות מחיר) built in the admin, kept in the PRIVATE store next to the requests:
@@ -119,7 +120,9 @@ const forClient = q => {
   return rest;
 };
 
-export default async function handler(req, res) {
+// Redis budget 25.12: every request runs in one Redis scope (read once, stamp once, "db-down" when Redis refuses)
+export default function handler(req, res) { return redisScope(res, () => route(req, res)); }
+async function route(req, res) {
   // /api/hotels is served here (see vercel.json) so the site stays within the plan's function count.
   if (new URL(req.url, 'http://x').searchParams.has('_h')) return hotelsHandler(req, res);
   if (new URL(req.url, 'http://x').searchParams.has('_e')) return eventsHandler(req, res);   // /api/events: the events calendar + app settings

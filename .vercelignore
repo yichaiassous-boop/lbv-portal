@@ -10,3 +10,6 @@ data/
 
 # the WhatsApp link service runs on its own server (Railway / Google), not on Vercel
 wa/
+
+# internal notes, not for the public site
+docs/

@@ -34,7 +34,7 @@ const sign = p => crypto.createHmac('sha256', secret()).update('artist-session:'
 export const artistCookie = id => { const p = Buffer.from(JSON.stringify({ a: id, exp: Date.now() + AC_DAYS * 864e5 })).toString('base64url'); return `${AC}=${p}.${sign(p)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${AC_DAYS * 86400}`; };
 export const artistClear = `${AC}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 function artistSession(req) {
-  const raw = (req.headers.cookie || '').split(/;s*/).find(c => c.startsWith(AC + '='));
+  const raw = (req.headers.cookie || '').split(/;\s*/).find(c => c.startsWith(AC + '='));
   if (!raw) return null;
   const [p, mac] = raw.slice(AC.length + 1).split('.');
   if (!p || !mac || !same(mac, sign(p))) return null;
@@ -102,7 +102,7 @@ export default async function artistsHandler(req, res) {
       if (req.method === 'DELETE') { res.setHeader('Set-Cookie', artistClear); return send(res, 200, { ok: true }); }
       const id = artistSession(req);
       const a = id ? await getJ(K.artists, id) : null;
-      if (!a) return send(res, 401, { error: 'login' });
+      if (!a || !a.login) return send(res, 401, { error: 'login' });   // audit 1.12: access turned off → his open session ends too
       // owner 22.11: the artist changes his own password (the owner can always set a new one in "פרטים")
       if (req.method === 'POST') {
         let b = {}; try { b = (await readBody(req)) || {}; } catch (e) { return send(res, 400, { error: 'bad-json' }); }

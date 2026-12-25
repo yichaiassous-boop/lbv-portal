@@ -59,6 +59,8 @@
   // The HTML ships with the same content, so the page reads fine before (or without) this step.
   const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const asset = p => !p ? '' : /^(https?:|data:|\/)/.test(p) ? p : MEDIA + p.replace(/^media\//, '');
+  // Audit 1.12: a link typed in the admin may only lead to a web page, a phone, an email or a place on this site.
+  const safeHref = u => { const s = String(u || '').trim(); return /^(https?:|tel:|mailto:|#|\/)/i.test(s) ? s : (/^[\w.-]+\.[a-z]{2,}(\/|$)/i.test(s) ? 'https://' + s : '#'); };
   const SITE = MEDIA.replace(/media\/$/, '');
   // Live preview inside the admin: the page shows the admin's unsaved content and is updated in place.
   const PREVIEW = /[?&]preview\b/.test(location.search) && window.parent !== window;
@@ -112,7 +114,7 @@
       const soonArt = $('.trips__card--soon svg')?.outerHTML || '';
       cards.innerHTML = trips.map(t => {
         const book = t.bookingUrl && (t.bookingUrl[L] || t.bookingUrl.fr || t.bookingUrl.he);
-        const href = t.link || book || '#contact';
+        const href = safeHref(t.link || book || '#contact');
         const ext = /^https?:/.test(href) ? ' target="_blank" rel="noopener"' : '';
         const visual = t.image ? `<img src="${esc(asset(t.image))}" alt="" loading="lazy">` : soonArt;
         return `<li><a href="${esc(href)}"${ext} class="trips__card${t.image ? '' : ' trips__card--soon'}">${visual}${badge(t)}<b>${esc(tr(t).name)}</b><small>${esc(tr(t).place)}</small></a></li>`;
@@ -149,7 +151,7 @@
       else if (ct.phone && h === 'tel:' + CONTACT0.phone) a.href = 'tel:+' + intl(ct.phone);
       else if (ct.phone2 && h === 'tel:' + CONTACT0.phone2) a.href = 'tel:+' + intl(ct.phone2);
       else if (ct.email && h === 'mailto:' + CONTACT0.email) a.href = 'mailto:' + ct.email;
-      else for (const k of ['instagram', 'tiktok', 'facebook', 'youtube']) if (ct[k] && h.includes(CONTACT0[k])) a.href = ct[k];
+      else for (const k of ['instagram', 'tiktok', 'facebook', 'youtube']) if (ct[k] && h.includes(CONTACT0[k])) a.href = safeHref(ct[k]);
     });
     if (ct.whatsapp) WA = intl(ct.whatsapp);
   }
@@ -208,8 +210,8 @@
           ${points.length ? `<ul class="ticks">${points.map(x => `<li>${x.lead ? `<b>${esc(x.lead)}</b> ` : ''}${esc(x.text || '')}</li>`).join('')}</ul>` : ''}
           ${has(f('note')) ? `<p>${esc(f('note'))}</p>` : ''}
           <div class="actions">
-            ${book && open ? `<a class="btn btn--lake" href="${esc(book)}" target="_blank" rel="noopener">${TP.book}</a>` : ''}
-            ${rooms ? `<a class="btn btn--line" href="${esc(rooms)}" target="_blank" rel="noopener">${TP.rooms}</a>` : ''}
+            ${book && open ? `<a class="btn btn--lake" href="${esc(safeHref(book))}" target="_blank" rel="noopener">${TP.book}</a>` : ''}
+            ${rooms ? `<a class="btn btn--line" href="${esc(safeHref(rooms))}" target="_blank" rel="noopener">${TP.rooms}</a>` : ''}
             ${book && open ? '' : `<button class="btn btn--sun" type="button" data-signup="${esc(t.id)}" data-signup-name="${esc(name)}">${TP.signup}</button>`}
           </div>
         </div>${media}
@@ -312,17 +314,17 @@
   function initSheet(s) {
     const barEl = document.createElement('div');
     barEl.className = 'sheet__bar';
-    barEl.innerHTML = `<button class="sheet__close" type="button">${RTL ? '&#8594;' : '&#8592;'} ${closeLabel}</button><strong>${brand(s.dataset.title || '')}</strong>`;
+    barEl.innerHTML = `<button class="sheet__close" type="button">${RTL ? '&#8594;' : '&#8592;'} ${closeLabel}</button><strong>${brand(esc(s.dataset.title || ''))}</strong>`;   // audit 1.12: titles from the admin are escaped
     s.prepend(barEl);
     // Windows with a data-hero image get the dark theme and a cinematic banner carrying their title.
     if (s.dataset.hero) {
-      const src = /^(https?:|\/)/.test(s.dataset.hero) ? s.dataset.hero : MEDIA + s.dataset.hero;
+      const src = esc(/^(https?:|\/)/.test(s.dataset.hero) ? s.dataset.hero : MEDIA + s.dataset.hero);
       const media = /\.mp4$/.test(src)
         ? `<video src="${src}" autoplay muted loop playsinline aria-hidden="true"></video>`
         : `<img src="${src}" alt="" loading="lazy">`;
       const hero = document.createElement('header');
       hero.className = 'sheet-hero';
-      hero.innerHTML = `${media}<div class="wrap"><h2>${brand(s.dataset.heroText || s.dataset.title)}</h2></div><span class="horizon__line"></span>`;
+      hero.innerHTML = `${media}<div class="wrap"><h2>${brand(esc(s.dataset.heroText || s.dataset.title))}</h2></div><span class="horizon__line"></span>`;
       barEl.after(hero);
       s.classList.add('sheet--dark', 'has-hero');
     }
@@ -333,7 +335,7 @@
   const arrow = RTL ? '&#8594;' : '&#8592;';
   function setBack(sheet, from) {
     sheet._from = from || null;
-    sheet.querySelector('.sheet__close').innerHTML = from ? `${arrow} ${backTo}${from.sheet.dataset.title || ''}` : `${arrow} ${closeLabel}`;
+    sheet.querySelector('.sheet__close').innerHTML = from ? `${arrow} ${backTo}${esc(from.sheet.dataset.title || '')}` : `${arrow} ${closeLabel}`;
   }
   function goBack() {
     const from = openSheetEl && openSheetEl._from;

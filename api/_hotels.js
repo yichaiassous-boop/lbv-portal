@@ -26,9 +26,10 @@
 //   GET  ?script=export   POST ?script=sheet
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import path from 'node:path';
 import { isAuthed, readBody } from './_lib.js';
-import { redis, redisReady } from './_redis.js';
+import { redis, redisReady, reqStore, budget, readBudget } from './_redis.js';
 import { generateClientTokenFromReadWriteToken } from '@vercel/blob/client';
 import { inboxOf } from './_inbox.js';
 // owner 26.11: a file shared from the phone (שתף ← LBV): also documents (a price quote, a menu, a contract)
@@ -41,33 +42,94 @@ function localLoad() { try { return JSON.parse(fs.readFileSync(LOCAL(), 'utf8'))
 function localSave(db) { fs.mkdirSync(path.dirname(LOCAL()), { recursive: true }); fs.writeFileSync(LOCAL(), JSON.stringify(db)); }
 export const hotelsReady = () => Boolean(LOCAL() || redisReady());
 
+/* Redis budget 25.12: the change stamp. "app:rev" is one small hash: area → time of its last write
+   (hs = the hotel cards; calls = the phone's calls; inbox; ilan; ev = events; fn, ar, in, of, tw, nw, app …).
+   Every write below moves its area's stamp once per request, in the same pipeline. Screens ask for the stamp
+   (?rev=1) and load the full data only when it moved. Keys that change on every robot run and are not shown
+   live are left out. */
+const REV = 'app:rev';
+const REV_SKIP = new Set([REV, 'hs:health', 'hs:phonestat']);
+const REV_KEY = { 'hs:calls': 'calls', 'hs:files': 'calls', 'hs:hidenames': 'calls', 'ph:book': 'calls', 'hs:inbox': 'inbox', 'hs:inbox:b': 'inbox', 'hs:inbox:gone': 'inbox', 'hs:mfiles': 'inbox', 'hs:senders': 'inbox', 'hs:ilan': 'ilan', 'hs:ilan:c': 'ilan', 'hs:ilan:t': 'ilan' };
+const revArea = key => { key = String(key); if (REV_SKIP.has(key) || /^budget:/.test(key)) return ''; return REV_KEY[key] || (/^wa:/.test(key) ? 'calls' : key.split(':')[0]); };
+/** The extra command that moves the stamp (none if this request already moved it, or the key is quiet). */
+function revCmd(key) {
+  const a = revArea(key), st = reqStore();
+  if (!a || st?.quiet.has(key) || st?.bumped.has(a)) return [];
+  st?.bumped.add(a);
+  return [['HSET', REV, a, String(Date.now())]];
+}
+const localRev = (db, key) => { const c = revCmd(key)[0]; if (c) (db[REV] ??= {})[c[2]] = c[3]; };
+/* Redis budget 25.12: one request reads a hash once (the robot's status read every card's hotels six times).
+   The read is kept for this request only (api/_redis.js redisScope) and follows this request's own writes. */
+const memo = () => reqStore()?.cache || null;
+const fieldKey = (key, field) => key + '\u0000' + field;
+
 const kv = {
   async hgetall(key) {
     if (LOCAL()) return localLoad()[key] || {};
-    const [r] = await redis([['HGETALL', key]]);
-    const out = {};
-    if (Array.isArray(r)) for (let i = 0; i < r.length; i += 2) out[r[i]] = r[i + 1];
-    else if (r && typeof r === 'object') Object.assign(out, r);
-    return out;
+    const m = memo();
+    if (m?.has(key)) return { ...(await m.get(key)) };
+    const read = redis([['HGETALL', key]]).then(([r]) => {
+      const out = {};
+      if (Array.isArray(r)) for (let i = 0; i < r.length; i += 2) out[r[i]] = r[i + 1];
+      else if (r && typeof r === 'object') Object.assign(out, r);
+      return out;
+    });
+    if (m) { m.set(key, read); read.catch(() => m.delete(key)); }
+    return { ...(await read) };
   },
   async hget(key, field) {
     if (LOCAL()) return (localLoad()[key] || {})[field] ?? null;
+    const m = memo();
+    if (m?.has(key)) return (await m.get(key))[field] ?? null;
+    if (m?.has(fieldKey(key, field))) return m.get(fieldKey(key, field));
     const [r] = await redis([['HGET', key, field]]);
+    m?.set(fieldKey(key, field), r ?? null);
     return r ?? null;
   },
   async hset(key, field, value) {
-    if (LOCAL()) { const db = localLoad(); (db[key] ??= {})[field] = value; return localSave(db); }
-    await redis([['HSET', key, field, value]]);
+    if (LOCAL()) { const db = localLoad(); (db[key] ??= {})[field] = value; localRev(db, key); return localSave(db); }
+    await redis([['HSET', key, field, value], ...revCmd(key)]);
+    const m = memo();
+    if (m) { if (m.has(key)) m.set(key, m.get(key).then(o => ({ ...o, [field]: value }))); m.set(fieldKey(key, field), value); }
   },
   async hdel(key, field) {
-    if (LOCAL()) { const db = localLoad(); if (db[key]) delete db[key][field]; return localSave(db); }
-    await redis([['HDEL', key, field]]);
+    if (LOCAL()) { const db = localLoad(); if (db[key]) delete db[key][field]; localRev(db, key); return localSave(db); }
+    await redis([['HDEL', key, field], ...revCmd(key)]);
+    const m = memo();
+    if (m) { if (m.has(key)) m.set(key, m.get(key).then(o => { const x = { ...o }; delete x[field]; return x; })); m.set(fieldKey(key, field), null); }
   },
   async del(key) {
-    if (LOCAL()) { const db = localLoad(); delete db[key]; return localSave(db); }
-    await redis([['DEL', key]]);
+    if (LOCAL()) { const db = localLoad(); delete db[key]; localRev(db, key); return localSave(db); }
+    await redis([['DEL', key], ...revCmd(key)]);
+    const m = memo();
+    if (m) { m.set(key, Promise.resolve({})); for (const k of [...m.keys()]) if (k.startsWith(key + '\u0000')) m.delete(k); }
   },
 };
+/** Redis budget 25.12: the change stamp + how much of the month's free plan is used (2 small commands). */
+async function revNow() {
+  if (LOCAL()) return { rev: localLoad()[REV] || {}, budget: budget() };
+  const [rev, b] = await Promise.all([redis([['HGETALL', REV]]).then(([r]) => { const o = {}; if (Array.isArray(r)) for (let i = 0; i < r.length; i += 2) o[r[i]] = r[i + 1]; return o; }), readBudget()]);
+  return { rev, budget: b };
+}
+/* Redis budget 25.12: the robot's last full status answer, per robot, gzip-packed in one string key "stc:<id>"
+   (written with plain SET, so it moves no change stamp). Kept 2 hours; trusted for an hour at most, so the
+   time-based work (mail every 4 hours, watch windows, ended cards) is never more than an hour late. */
+const STATUS_FRESH = 60 * 60e3;
+const statusCache = {
+  key: id => 'stc:' + String(id).slice(0, 60),
+  async get(id) {
+    const v = LOCAL() ? localLoad()['raw:' + this.key(id)] ?? null : (await redis([['GET', this.key(id)]]))[0];
+    return typeof v === 'string' && v ? JSON.parse(zlib.gunzipSync(Buffer.from(v, 'base64')).toString('utf8')) : null;
+  },
+  async put(id, entry) {
+    const v = zlib.gzipSync(JSON.stringify(entry)).toString('base64');
+    if (LOCAL()) { const db = localLoad(); db['raw:' + this.key(id)] = v; return localSave(db); }
+    await redis([['SET', this.key(id), v, 'EX', 7200]]);
+  },
+};
+/** What the screens do at this budget: slow = poll every 5 minutes, stop = no background polling. */
+const budgetFlags = b => ({ slow: b.level >= 1, stop: b.level >= 2 });
 const getJ = async (key, field, fb = null) => { const v = await kv.hget(key, field); if (v == null) return fb; try { return JSON.parse(v); } catch (e) { return fb; } };
 const setJ = (key, field, v) => kv.hset(key, field, JSON.stringify(v));
 const allJ = async key => Object.values(await kv.hgetall(key)).map(v => { try { return JSON.parse(v); } catch (e) { return null; } }).filter(Boolean);
@@ -157,9 +219,9 @@ async function sortExamples() {
 /** The date in Israel, YYYY-MM-DD. */
 const jDay = t => new Date(t).toLocaleDateString('en-CA', { timeZone: 'Asia/Jerusalem' });
 /** owner 24.11: places to call back today: a reminder that is due (its day came), or a "we'll call you back" that nobody answered for a day. */
-async function followList(svs) {
+async function followList(svs, hsOf = null) {   // hsOf: the hotels already read by the caller (Redis budget 25.12)
   const today = jDay(Date.now()), out = [];
-  for (const sv of svs) for (const ho of await allJ(K.hotels(sv.id))) {
+  for (const sv of svs) for (const ho of hsOf?.get(sv.id) || await allJ(K.hotels(sv.id))) {
     if (['closed', 'no'].includes(ho.status) || !(ho.followUp || ho.followWhat || ho.status === 'followup')) continue;
     const last = (ho.log || []).map(l => l.at).filter(Boolean).sort().pop() || ho.updatedAt || ho.createdAt || '';
     const due = ho.followUp || (last ? jDay((Date.parse(last) || Date.now()) + 864e5) : today);
@@ -837,6 +899,8 @@ export default async function hotelsHandler(req, res) {
     const ilanReq = Boolean(q('ilan') || body.op === 'ilan' || q('calls') || body.op === 'tag');   // the Ilan tab has its own rule (owner + מעיין), not the hotels area
     if (!ilanReq && !(await (await import('./_areas.js')).hasArea(s, 'hotels'))) return send(res, 403, { error: 'forbidden' });
     const uid = meId(s);
+    // Redis budget 25.12: the screens' poll asks only "did anything change?" (a few bytes); the full GET only when it did
+    if (req.method === 'GET' && q('rev')) { const r = await revNow(); return send(res, 200, { rev: r.rev, budget: isOwner(s) ? r.budget : undefined, ...budgetFlags(r.budget) }); }
 
     /* ----- owner 22.11: every call on the work phone, sorted by who called (by the number): Ilan, a hotel, an artist, a client, other.
        It includes the calls with Ilan, so only the owner and מעיין see it (like the Ilan tab). ----- */
@@ -1055,17 +1119,20 @@ export default async function hotelsHandler(req, res) {
     }
 
     if (req.method === 'GET' && !q('survey')) {
+      const rv = await revNow().catch(() => ({ rev: {}, budget: budget() }));   // Redis budget 25.12: the stamp first, so a write during this read shows next poll
       const u = await userRec(uid);
       const all = (await allJ(K.surveys)).filter(sv => canSee(s, sv)).sort((a, b) => (b.createdAt > a.createdAt ? 1 : -1));
+      // Redis budget 25.12: each card's hotels are read once here; followList / wa / watch below reuse the same read
+      const hsOf = new Map(await Promise.all(all.map(async sv => [sv.id, await allJ(K.hotels(sv.id))])));
       const surveys = await Promise.all(all.map(async sv => {
-        const hs = await allJ(K.hotels(sv.id));
+        const hs = hsOf.get(sv.id);
         return { ...sv, mine: sv.by?.id === uid, manage: canManage(s, sv), token: canManage(s, sv) && sv.link ? viewToken(sv.id) : undefined,
           count: hs.length, avail: hs.filter(h => h.avail === 'available' || h.avail === 'partial').length, follow: hs.filter(h => h.status === 'followup').length,
           booked: hs.filter(h => h.booked).map(h => ({ id: h.id, name: h.name || '' })),
           afterAsk: eventPassed(sv) ? hs.filter(h => h.booked && !h.after && !h.afterSkip).map(h => ({ id: h.id, name: h.name || '' })) : [] };
       }));
       const managers = await managerList(req);
-      return send(res, 200, { me: { id: uid, name: s.n, role: s.r }, robot: isOwner(s) ? await robotHealth() : undefined, follow: await followList(all), wait: await waitList(s), mode: u.mode || { on: false }, windows: (u.windows || []).slice(-60), wa: await (async () => { const w = []; for (const sv of all) w.push(...robotJobs(sv, await allJ(K.hotels(sv.id))).wa); return w.slice(0, 300); })(), watch: await (async () => { const w = []; for (const sv of all) w.push(...robotJobs(sv, await allJ(K.hotels(sv.id))).watch.map(x => ({ phone: x.phone, from: x.from, to: x.to }))); return w.slice(0, 300); })(), connection: await (async () => { const r = (await robotOf(uid)).u; return { connected: !!r.keyHash, ping: r.ping || null, last: r.lastCall || null, skipped: r.skipped || 0, app: !!r.app?.url, appLast: r.app?.last || null }; })(), surveys, managers });
+      return send(res, 200, { me: { id: uid, name: s.n, role: s.r }, robot: isOwner(s) ? await robotHealth() : undefined, follow: await followList(all, hsOf), wait: await waitList(s), mode: u.mode || { on: false }, windows: (u.windows || []).slice(-60), ...(() => { const wa = [], watch = []; for (const sv of all) { const j = robotJobs(sv, hsOf.get(sv.id)); wa.push(...j.wa); watch.push(...j.watch.map(x => ({ phone: x.phone, from: x.from, to: x.to }))); } return { wa: wa.slice(0, 300), watch: watch.slice(0, 300) }; })(), rev: rv.rev, budget: isOwner(s) ? rv.budget : undefined, ...budgetFlags(rv.budget), connection: await (async () => { const r = (await robotOf(uid)).u; return { connected: !!r.keyHash, ping: r.ping || null, last: r.lastCall || null, skipped: r.skipped || 0, app: !!r.app?.url, appLast: r.app?.last || null }; })(), surveys, managers });
     }
 
     // "חיבור האפליקציה": the robot's address + the app secret, handed only to the logged-in owner of that robot
@@ -1439,11 +1506,22 @@ const inbox = inboxOf({ kv, getJ, setJ, allJ, K, str, link, pick, rid, now, norm
   token: (pathname, type) => generateClientTokenFromReadWriteToken({ token: process.env.BLOB_READ_WRITE_TOKEN, pathname, allowedContentTypes: [type], maximumSizeInBytes: 30 * 1024 * 1024, addRandomSuffix: true, validUntil: Date.now() + 20 * 60e3 }) });
 async function script(req, res, what, userId, b) {
   if (['fileup', 'filedone', 'inboxput', 'inboxread'].includes(what)) return inbox.script(req, res, what, userId, b);
+  reqStore()?.quiet.add(K.users);   // Redis budget 25.12: the robot's own ping is not a change the screens reload for
   const u = await userRec(userId);
   u.ping = now();
 
   if (what === 'status') {
+    // Redis budget 25.12: at 90% of the month's free plan the robot runs at most every 30 minutes (this run is skipped)
+    const bq = budget().known ? budget() : await readBudget().catch(() => budget());
+    if (bq.level >= 2 && Date.now() - (Date.parse(u.statusAt) || 0) < 30 * 60e3) { await saveUser(userId, u); return send(res, 503, { error: 'rest', budget: bq.pct }); }
+    u.statusAt = now();
     await saveUser(userId, u);
+    // Redis budget 25.12: nothing was written since the last full answer (app:rev did not move) and it is less than
+    // an hour old → the same answer again, from one small packed key, instead of reading every card and call.
+    // The answer is a function of the data and the time only, so the robot (and the phone's "jobs") see no difference.
+    const revAtStart = (await revNow().catch(() => null))?.rev || null;
+    const cached = revAtStart && await statusCache.get(userId).catch(() => null);
+    if (cached && JSON.stringify(cached.rev) === JSON.stringify(revAtStart) && Date.now() - cached.at < STATUS_FRESH) return send(res, 200, cached.out);
     const surveys = (await allJ(K.surveys)).filter(sv => sv.by?.id === userId || userId === 'owner');
     const active = await Promise.all(surveys.map(async sv => ({
       id: sv.id, title: sv.title, from: sv.from, to: sv.to, need: sv.need, area: sv.area, levels: sv.levels, sheet: sv.sheet !== false, sheetUrl: sv.sheetUrl || '',
@@ -1575,7 +1653,9 @@ async function script(req, res, what, userId, b) {
         .map(c => ({ id: c.id, at: c.at, name: c.name || '', phone: whoOf(c).d, local: !!c.local, text: c.local ? str(c.sum?.transcript || '', 30000) : '' }));
     }
     const inboxSt = userId === 'owner' ? await inbox.status(surveys) : null;
-    return send(res, 200, { inbox: inboxSt, briefs, placeCalls, inboxPlaces: [...inboxPlaces.values()].slice(0, 200), mailKnown: [...mailKnown].slice(-3000), sortCalls, sortExamples: sortExamplesOut, funMail, funRead, ilan, windows, mode, surveys: active, outbox, threads, asks, watch: jobs.watch.slice(0, 300), parses: jobs.parses.slice(0, 5), mailScan: jobs.mailScan.concat(jobs.mailAuto).slice(0, 5), photoCheck: jobs.photoCheck.slice(0, 4), webLook: jobs.webLook.slice(0, 3), webRedo: jobs.webRedo.slice(0, 2), relisten: jobs.relisten.slice(0, 1), wa: jobs.wa.slice(0, 300) });
+    const out = { inbox: inboxSt, briefs, placeCalls, inboxPlaces: [...inboxPlaces.values()].slice(0, 200), mailKnown: [...mailKnown].slice(-3000), sortCalls, sortExamples: sortExamplesOut, funMail, funRead, ilan, windows, mode, surveys: active, outbox, threads, asks, watch: jobs.watch.slice(0, 300), parses: jobs.parses.slice(0, 5), mailScan: jobs.mailScan.concat(jobs.mailAuto).slice(0, 5), photoCheck: jobs.photoCheck.slice(0, 4), webLook: jobs.webLook.slice(0, 3), webRedo: jobs.webRedo.slice(0, 2), relisten: jobs.relisten.slice(0, 1), wa: jobs.wa.slice(0, 300) };
+    if (revAtStart) await statusCache.put(userId, { rev: revAtStart, at: Date.now(), out }).catch(() => {});   // Redis budget 25.12
+    return send(res, 200, out);
   }
 
   // The robot's web-app address (for the phone app) + when the app last sent a recording

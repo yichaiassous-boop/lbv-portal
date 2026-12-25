@@ -7,7 +7,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { redis, redisReady } from './_redis.js';
+import { redis, redisReady, budget } from './_redis.js';
 
 export const SCREENS_HOST = 'https://lbv-screens.vercel.app';
 const STEPS = ['WELCOME', 'FLAME', 'FULL', 'THANKS'];
@@ -27,11 +27,18 @@ async function set(key, value, ttl) {
   if (LOCAL()) { const db = localDb(); db['raw:' + key] = value; return localPut(db); }
   await redis([ttl ? ['SET', key, value, 'EX', ttl] : ['SET', key, value]]);
 }
-const json = async (key, fb) => { const v = await get(key); if (v == null) return fb; try { return JSON.parse(v); } catch (e) { return fb; } };
+const parse = (v, fb) => { if (v == null) return fb; try { return JSON.parse(v); } catch (e) { return fb; } };
+const json = async (key, fb) => parse(await get(key), fb);
+/** Redis budget 25.12: several keys in one command (the remote asks every few seconds: one MGET, not two GETs). */
+async function getMany(keys) {
+  if (LOCAL()) { const db = localDb(); return keys.map(k => db['raw:' + k] ?? null); }
+  const [r] = await redis([['MGET', ...keys]]);
+  return keys.map((k, i) => (Array.isArray(r) && typeof r[i] === 'string' ? r[i] : null));
+}
 
+const withDefaults = v => ({ ...DEFAULTS, ...v, prices: { ...DEFAULTS.prices, ...(v.prices || {}) } });
 async function settings() {
-  const v = await json('screens:settings', {});
-  return { ...DEFAULTS, ...v, prices: { ...DEFAULTS.prices, ...(v.prices || {}) } };
+  return withDefaults(await json('screens:settings', {}));
 }
 
 /** The evening link from Yonathan's gala admin: https://…/live-screen#s=<session>&k=<token>. */
@@ -63,7 +70,8 @@ async function gala(link) {
 
 /** Everything the remote screen shows. The evening link is sent only as "set / not set" plus its host. */
 export async function screensState() {
-  const [s, player] = await Promise.all([settings(), json('screens:video-player', null)]);
+  const [rawS, rawP] = await getMany(['screens:settings', 'screens:video-player']);
+  const s = withDefaults(parse(rawS, {}) || {}), player = parse(rawP, null);
   const l = parseLink(s.link);
   return {
     step: s.step, epoch: s.epoch, prices: s.prices, updatedAt: s.updatedAt,
@@ -71,6 +79,7 @@ export async function screensState() {
     gala: await gala(s.link),
     video: { live: !!player && Date.now() - (player.at || 0) < 15000, playing: !!player?.playing },
     now: Date.now(),
+    slow: budget().level >= 1,   // Redis budget 25.12: the remote asks less often
   };
 }
 

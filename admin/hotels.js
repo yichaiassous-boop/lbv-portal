@@ -29,12 +29,12 @@ let busy = false;
 async function api(method, qs = '', body) {
   const r = await fetch('/api/hotels' + qs, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
   if (r.status === 401) { ctx.toast('פג תוקף הכניסה. היכנסו שוב', 'err'); ctx.showLogin(); throw new Error('login'); }
-  if (r.status === 503) throw new Error('not-configured');
   const j = await r.json().catch(() => ({}));
+  if (r.status === 503) throw new Error(j.error === 'db-down' ? 'db-down' : 'not-configured');   // Redis budget 25.12: "down" is not "not connected"
   if (!r.ok) throw new Error(j.error || String(r.status));
   return j;
 }
-const fail = e => { if (e.message !== 'login') ctx.toast(e.message === 'not-configured' ? 'מסד הנתונים (Redis) עוד לא מחובר לאתר' : 'משהו השתבש. נסו שוב', 'err'); };
+const fail = e => { if (e.message !== 'login') ctx.toast(e.message === 'not-configured' ? 'מסד הנתונים (Redis) עוד לא מחובר לאתר' : e.message === 'db-down' ? 'מאגר הנתונים לא זמין כרגע. הנתונים שמורים, נסו שוב מאוחר יותר' : 'משהו השתבש. נסו שוב', 'err'); };
 
 /** Open one hotel card (from the hotels catalog, owner 22.11). */
 export function showHotel(surveyId, hotelId) { openSurvey = surveyId; openHotel = hotelId; cur = null; look = { text: '', results: null, open: null }; }
@@ -191,12 +191,18 @@ const relDay = iso => {
   if (n < 14) return 'לפני שבוע'; if (n < 30) return `לפני ${Math.round(n / 7)} שבועות`;
   if (n < 60) return 'לפני חודש'; return `לפני ${Math.round(n / 30)} חודשים`;
 };
-/** Checks every 30 seconds (up to 15 minutes) whether the summary the owner asked for is ready. */
+/** Checks every 30 seconds (up to 15 minutes) whether the summary the owner asked for is ready.
+ *  Redis budget 25.12: first the small change stamp of the calls; the lookup (every card's hotels) only when it moved. */
 function waitFor(pc, done) {
-  let n = 0;
+  let n = 0, seen;
   const t = setInterval(async () => {
     if (++n > 30) return clearInterval(t);
     try {
+      const st = await revStamp();
+      if (st?.stop) return clearInterval(t);   // 90% of the month's plan: no background checks (the summary still comes; open the page again)
+      const calls = st?.rev?.calls ?? null;
+      if (calls !== null && seen !== undefined && calls === seen) return;   // no call changed since the last look
+      seen = calls;
       const r = await api('GET', '?lookup=' + encodeURIComponent(pc.phone || pc.name));
       const x = (r.phone || []).find(y => y.id === pc.id);
       if (x?.sum) { clearInterval(t); Object.assign(pc, x); if (!x.sum.error) { notify('הסיכום מוכן', 'השיחה מ-' + when(pc.at)); done(); } }
@@ -715,27 +721,41 @@ function notify(title, body) {
   try { navigator.serviceWorker?.getRegistration('/admin/').then(r => r ? r.showNotification(title, { body, icon: '/media/icon-gold.png', lang: 'he', dir: 'rtl' }) : new Notification(title, { body, icon: '/media/icon-gold.png' })); } catch (e) {}
 }
 // While the page is open (also in the background): tell about new calls and ready summaries.
-let lastSeen = null, pollT = null, pollSig = null;
+let lastSeen = null, pollT = null, pollNext = 0;
+/* Redis budget 25.12: what changed on another screen (the phone app, a call that came in, the computer) still shows
+   here by itself, but the poll asks only for the change stamp (?rev=1, a few bytes) every 60 seconds, every 5 minutes
+   when the month's free plan runs low (slow), every 30 minutes at 90% (stop). The full data only when the stamp moved.
+   Only while this page is on screen (it used to go on on every page with a .card, also after leaving the hotels). */
+const POLL = { normal: 60e3, slow: 5 * 60e3, stop: 30 * 60e3 };
+const pollWait = j => (j?.stop ? POLL.stop : j?.slow ? POLL.slow : POLL.normal);
+/** The stamp of the hotel cards and of the calls ({ hs, calls, … }), or null when it can't be read. */
+async function revStamp() {
+  const r = await fetch('/api/hotels?rev=1', { cache: 'no-store' });
+  if (!r.ok) return null;
+  return r.json();
+}
 function startPolling() {
   if (pollT) return;
-  // Every 30 seconds: what changed on another screen (the phone app, a call that came in, the computer) shows here by itself.
+  pollNext = Date.now() + pollWait(home);
   pollT = setInterval(async () => {
-    if (document.hidden || !document.querySelector('#page .hs-acts, #page .hs-setup, #page .hs-look, #page .card')) return;
+    if (document.hidden || !document.querySelector('#page .hs-mode') || Date.now() < pollNext) return;
+    pollNext = Date.now() + POLL.normal;
     try {
+      const st = await revStamp();
+      if (!st) { pollNext = Date.now() + POLL.slow; return; }   // the store is down: ask again in 5 minutes, quietly
+      pollNext = Date.now() + pollWait(st);
+      if ((st.rev?.hs || '') === (home?.rev?.hs || '')) return;   // nothing changed
+      const busy = document.activeElement?.matches?.('input, textarea, select') || document.querySelector('#page form:not(.hs-look__f), .hs-wiz, .hs-look__out:not(:empty), dialog[open]');
+      if (busy) { pollNext = Date.now() + 15e3; return; }   // a form is open: try again soon
       const r = await fetch('/api/hotels'); if (!r.ok) return; const j = await r.json();
       const last = j.connection?.last || null;
       if (lastSeen && last && last !== lastSeen && typeof Notification !== 'undefined' && Notification.permission === 'granted') notify('שיחה חדשה עם מלון נקלטה', 'פותחים את סקר המלונות לראות מה נכנס');
       lastSeen = last;
-      const sig = JSON.stringify([last, (j.surveys || []).map(x => [x.id, x.count, x.avail, x.follow, x.updatedAt || x.title])]);
-      const busy = document.activeElement?.matches?.('input, textarea, select') || document.querySelector('#page form:not(.hs-look__f), .hs-wiz, .hs-look__out:not(:empty), dialog[open]');
-      if (sig === pollSig || busy) { if (!busy) pollSig = sig; return; }   // nothing new, or a form is open: try again next time
-      const first = pollSig === null; pollSig = sig;
-      if (first) return;
-      home = j;
+      home = j; pushWindows();
       if (cur) { try { cur = await api('GET', '?survey=' + encodeURIComponent(cur.survey.id)); } catch (e) {} }
       const y = scrollY; again(); requestAnimationFrame(() => scrollTo(0, y));
     } catch (e) {}
-  }, 30e3);
+  }, 15e3);
 }
 async function copy(text, ok) { try { await navigator.clipboard.writeText(text); ctx.toast(ok); } catch (e) { prompt('העתיקו:', text); } }
 

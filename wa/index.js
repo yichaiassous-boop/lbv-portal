@@ -17,7 +17,7 @@ import QRCode from 'qrcode';
 import pino from 'pino';
 import { put } from '@vercel/blob';
 import { HebrewCalendar, HDate, flags } from '@hebcal/core';
-import { storeReady, cmd, getJ, setJ, allJ, authState, forgetLogin } from './store.js';
+import { storeReady, cmd, getJ, setJ, authState, forgetLogin } from './store.js';
 
 const PORTAL = (process.env.PORTAL_URL || 'https://lbv-portal-phi.vercel.app').replace(/\/$/, '');
 const K = { state: 'wl:state', cmd: 'wl:cmd', key: 'wl:key', camps: 'wl:camps', day: d => 'wl:day:' + d, keys: 'hs:keys' };
@@ -168,16 +168,50 @@ async function sendTick() {
   ticking = true;
   try { await sendOne(); } finally { ticking = false; }
 }
+// Redis budget 25.12: the lists hash (every list with all its people) was read whole every 10 s (HGETALL); that alone
+// used up the free store's monthly bandwidth. Now only the list ids (HKEYS) are read, every 3 minutes; a list itself is
+// read when it is new, while it is paused (it may be resumed), and fresh right before each message (pause/stop/delete still
+// win). Done / stopped lists never change again, so they are not read again.
+const CAMPS_EVERY = 3 * 60e3;
+const camps = new Map();   // id → { status, at, capNoted } as last read
+let campsAt = 0;
+const remember = c => camps.set(c.id, { status: c.status, at: c.at, capNoted: c.note === 'cap' });
+async function refreshCamps() {
+  if (Date.now() - campsAt < CAMPS_EVERY) return;
+  const ids = (await cmd('HKEYS', K.camps)) || [];
+  const keep = new Set(ids);
+  for (const id of [...camps.keys()]) if (!keep.has(id)) camps.delete(id);   // deleted by the owner
+  const read = ids.filter(id => !camps.has(id) || camps.get(id).status === 'pause');
+  for (let i = 0; i < read.length; i += 20) {
+    const part = read.slice(i, i + 20);
+    const vals = (await cmd('HMGET', K.camps, ...part)) || [];
+    part.forEach((id, n) => { try { if (vals[n]) remember(JSON.parse(vals[n])); } catch (e) {} });
+  }
+  campsAt = Date.now();
+}
 async function sendOne() {
   if (billingStop || state.state !== 'open' || Date.now() < nextSendAt || quiet()) return;
-  const camps = (await allJ(K.camps)).filter(c => c.status === 'run' && Date.parse(c.at || 0) <= Date.now()).sort((a, b) => String(a.at).localeCompare(String(b.at)));
-  const c = camps[0];
-  if (!c) return;
+  await refreshCamps();
+  const due = [...camps.entries()].filter(([, m]) => m.status === 'run' && Date.parse(m.at || 0) <= Date.now()).sort((a, b) => String(a[1].at).localeCompare(String(b[1].at)));
+  if (!due.length) return;
+  const [id, memo] = due[0];
   const today = il().date;
   const sentToday = Number(await cmd('GET', K.day(today))) || 0;
-  if (sentToday >= DAY_CAP) { if (c.note !== 'cap') { c.note = 'cap'; await setJ(K.camps, c.id, c); } return; }
+  if (sentToday >= DAY_CAP) {
+    // Redis budget 25.12: the day's cap is reached: mark the list once, then look again in 10 minutes (not every 10 s)
+    nextSendAt = Date.now() + 10 * 60e3;
+    if (memo.capNoted) return;
+    const c = await getJ(K.camps, id);
+    if (!c) { camps.delete(id); return; }
+    if (c.status === 'run' && c.note !== 'cap') { c.note = 'cap'; await setJ(K.camps, c.id, c); }
+    remember(c);
+    return;
+  }
+  const c = await getJ(K.camps, id);   // fresh: the owner may have paused / stopped / deleted it
+  if (!c) { camps.delete(id); return; }
+  if (c.status !== 'run') { remember(c); return; }
   const it = (c.items || []).find(x => x.st === 'wait');
-  if (!it) { c.status = 'done'; c.doneAt = now(); delete c.note; await setJ(K.camps, c.id, c); return; }
+  if (!it) { c.status = 'done'; c.doneAt = now(); delete c.note; await setJ(K.camps, c.id, c); remember(c); return; }
   // owner 26.11: one message went out ~40 times: it was sent, then saving "sent" failed, so it stayed "waiting" and went again.
   // Now it is saved as "being sent" first (if that fails, nothing is sent), and never sent again by itself.
   it.st = 'sending'; it.at = now();
@@ -203,9 +237,10 @@ async function sendOne() {
   for (let n = 0; n < 5; n++) {   // saving the result: tried again, and even if it fails the item stays "being sent" (never resent)
     try {
       const cur = await getJ(K.camps, c.id);   // the owner may have paused / stopped / deleted it meanwhile
-      if (!cur) return;
+      if (!cur) { camps.delete(c.id); return; }
       if (cur.status !== 'run' && c.status === 'run') c.status = cur.status;
       await setJ(K.camps, c.id, c);
+      remember(c);
       return;
     } catch (e) { await sleep(3000); }
   }
@@ -213,8 +248,14 @@ async function sendOne() {
 
 /* ---------- the connection ---------- */
 let starting = false;
+// Redis budget 25.12: every reconnect reads the login and writes the state. A connection that keeps failing (or a code
+// nobody scans) used to retry every 5 s forever; now the wait doubles each time, up to 5 minutes, and is back to 5 s
+// once it is connected again or the owner presses "קוד חדש". One timer only, so two connects never overlap.
+let fails = 0, retry = null;
+const later = ms => { clearTimeout(retry); retry = setTimeout(connect, ms); };
 async function connect() {
   if (starting) return;
+  clearTimeout(retry);
   starting = true;
   try {
     const { state: auth, saveCreds } = await authState();
@@ -226,7 +267,7 @@ async function connect() {
     sock.ev.on('creds.update', saveCreds);
     sock.ev.on('connection.update', async u => {
       if (u.qr) await setState({ state: 'qr', qr: await QRCode.toDataURL(u.qr, { margin: 1, width: 320 }) });
-      if (u.connection === 'open') { await setState({ state: 'open', me: digits(sock.user?.id?.split(':')[0]), name: sock.user?.name || '' }); if (READ) refreshKnown(true); }
+      if (u.connection === 'open') { fails = 0; await setState({ state: 'open', me: digits(sock.user?.id?.split(':')[0]), name: sock.user?.name || '' }); if (READ) refreshKnown(true); }
       if (u.connection === 'close') {
         const code = u.lastDisconnect?.error?.output?.statusCode;
         sock = null;
@@ -234,7 +275,10 @@ async function connect() {
           await forgetLogin();
           await setState({ state: 'off', why: 'loggedOut' });
         } else await setState({ state: 'reconnecting', why: String(code || '') });
-        setTimeout(connect, code === DisconnectReason.loggedOut ? 2000 : 5000);
+        // right after a scan WhatsApp asks for a restart (515): that one is immediate and does not count as a failure
+        if (code === DisconnectReason.loggedOut) later(2000);
+        else if (code === DisconnectReason.restartRequired) later(1000);
+        else later(Math.min(5000 * 2 ** fails++, 5 * 60e3));
       }
     });
     if (READ) sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -248,7 +292,7 @@ async function connect() {
   } catch (e) {
     log.error('connect ' + e.message);
     await setState({ state: 'error', why: String(e.message).slice(0, 200) });
-    setTimeout(connect, 30000);
+    later(Math.max(30000, Math.min(5000 * 2 ** fails++, 5 * 60e3)));
   } finally { starting = false; }
 }
 
@@ -259,9 +303,12 @@ async function commands() {
   if (c === 'logout') {
     try { await sock?.logout(); } catch (e) {}
     await forgetLogin(); await setState({ state: 'off', why: 'owner' });
-    setTimeout(connect, 2000);
+    fails = 0; later(2000);
   }
-  if (c === 'restart') { try { sock?.end(new Error('restart')); } catch (e) {} }
+  if (c === 'restart') {
+    fails = 0;   // Redis budget 25.12: "קוד חדש" skips any long wait
+    if (sock) { try { sock.end(new Error('restart')); } catch (e) {} } else later(1000);
+  }
 }
 
 async function main() {
@@ -271,11 +318,14 @@ async function main() {
   if (READ) await refreshKnown(true);
   await connect();
   if (READ) setInterval(() => flush().catch(() => {}), 15000);
-  setInterval(() => commands().catch(() => {}), 5000);
+  // Redis budget 25.12: the owner's buttons are looked at every 60 s (was 5 s): "להתנתק" / "קוד חדש" act within a minute
+  setInterval(() => commands().catch(() => {}), 60000);
+  // the 10 s tick stays (the pacing between messages); it touches the store only when a list is due (see sendOne)
   setInterval(() => sendTick().catch(e => log.error('send ' + e.message)), 10000);
   budgetCheck().catch(e => log.error(e.message));
   setInterval(() => budgetCheck().catch(e => log.error(e.message)), 10 * 60e3);
-  setInterval(() => cmd('SET', K.state, JSON.stringify({ ...state, beat: now() })).catch(() => {}), 60000);
+  // Redis budget 25.12: heartbeat every 5 minutes (was 1); the admin calls it "down" after 12 minutes without one (api/_walink.js)
+  setInterval(() => cmd('SET', K.state, JSON.stringify({ ...state, beat: now() })).catch(() => {}), 5 * 60e3);
   // a tiny page for the host's health check
   http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end(state.state); }).listen(process.env.PORT || 8080);
 }
